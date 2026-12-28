@@ -396,12 +396,37 @@ unsafe fn collect(
     Ok(())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_INPUT:std::cell::RefCell<Option<Arc<Mutex<Shared>>>>=const{std::cell::RefCell::new(None)};
+}
+
 pub struct Mixer {
     worker: Option<Worker>,
     at: i64,
 }
 impl Mixer {
     pub fn open(sound: bool, mic: bool) -> Res<Self> {
+        #[cfg(test)]
+        if let Some(shared) = TEST_INPUT.with(|slot| slot.borrow().clone()) {
+            let (command, rx) = mpsc::channel();
+            let (tx, ready) = mpsc::channel();
+            let join = thread::spawn(move || {
+                if rx.recv() == Ok(true) {
+                    let _ = tx.send(Ok(()));
+                    let _ = rx.recv();
+                }
+            });
+            return Ok(Self {
+                worker: Some(Worker {
+                    shared,
+                    command,
+                    ready,
+                    join: Some(join),
+                }),
+                at: 0,
+            });
+        }
         if !sound && !mic {
             return Ok(Self {
                 worker: None,
@@ -590,4 +615,68 @@ fn staggered_start_and_clock_drift() {
         }
     }
     assert!(worst <= 48, "timing error {worst} samples");
+}
+
+// Inject a device invalidation into the same queue the WASAPI worker uses.
+// No device is opened or reconfigured. The recording must retain its prefix.
+#[test]
+fn lost_device_finalizes_both_containers() {
+    use crate::{
+        capture::{record_from, Rect},
+        Settings,
+    };
+    let dir = std::env::current_dir()
+        .unwrap()
+        .join("target/samples/audio-loss");
+    let r = Rect {
+        x: 0,
+        y: 0,
+        w: 320,
+        h: 240,
+    };
+    for id in [1, 2] {
+        for mp4 in [false, true] {
+            let mut cfg = Settings::defaults();
+            cfg.sound = true;
+            cfg.mic = true;
+            cfg.en = true;
+            cfg.mp4 = mp4;
+            cfg.dirs[0] = dir.clone();
+            let shared = Arc::new(Mutex::new(Shared {
+                inputs: vec![Timeline::new(), Timeline::new()],
+                error: None,
+            }));
+            TEST_INPUT.with(|slot| slot.replace(Some(Arc::clone(&shared))));
+            let (stop, rx) = mpsc::channel();
+            let mut n = 0;
+            let result = unsafe {
+                record_from(&cfg, r, rx, 0, |surface| {
+                    surface.test_pixels_mut().fill(64 + n * 16);
+                    let mut state = shared.lock().unwrap();
+                    if n == 3 {
+                        state.error = Some(format!("WASAPI ({id}) · device invalidated"));
+                        stop.send(())?;
+                    } else {
+                        for (i, q) in state.inputs.iter_mut().enumerate() {
+                            let mut pcm = vec![[0.; 2]; 3200];
+                            pcm[..480].fill(if i == 0 { [0.5, 0.] } else { [0., 0.5] });
+                            q.append(n as i64 * 3200, false, &pcm);
+                        }
+                    }
+                    n += 1;
+                    Ok(())
+                })
+            };
+            TEST_INPUT.with(|slot| slot.replace(None));
+            let err = result.err().unwrap().to_string();
+            let label = format!("WASAPI ({id})");
+            assert!(
+                err.contains(&label) && err.contains("Saved (1)") && !err.contains(".partial."),
+                "{err}"
+            );
+            let path = std::path::Path::new(err.rsplit_once(" · ").unwrap().1);
+            assert!(path.is_file());
+            assert_eq!(path.extension().unwrap(), if mp4 { "mp4" } else { "avi" });
+        }
+    }
 }

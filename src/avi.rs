@@ -94,7 +94,9 @@ pub struct Avi {
     file: BufWriter<File>,
     s: Spec,
     n: u32,
-    index: Vec<u8>,
+    // Only lengths vary. Tags alternate for audio, offsets follow RIFF padding.
+    // Generate the 16-byte index records when closing instead of retaining them.
+    lengths: Vec<u32>,
     len: u32,
     buf: Vec<u8>,
     #[cfg(test)]
@@ -108,7 +110,7 @@ impl Avi {
             file,
             s,
             n: 0,
-            index: vec![],
+            lengths: vec![],
             len: 4,
             buf: vec![],
             #[cfg(test)]
@@ -128,23 +130,20 @@ impl Avi {
         if len & 1 != 0 {
             self.file.write_all(&[0])?;
         }
-        self.index.extend_from_slice(tag);
-        for x in [16, self.len, len] {
-            self.index.extend_from_slice(&x.to_le_bytes())
-        }
+        self.lengths.push(len);
         self.len += 8 + len + (len & 1);
         Ok(())
     }
     pub fn bytes(&self) -> u64 {
-        self.len as u64 + self.index.len() as u64
+        self.len as u64 + 16 * self.lengths.len() as u64
     }
     pub fn frame(&mut self, px: &[u8], pcm: &[u8], repeat: bool) -> io::Result<()> {
         // Only commit index entries after the entire video/audio pair was written.
-        let mark = (self.len, self.index.len());
+        let mark = (self.len, self.lengths.len());
         let result = self.write_pair(px, pcm, repeat);
         if result.is_err() {
             self.len = mark.0;
-            self.index.truncate(mark.1);
+            self.lengths.truncate(mark.1);
         }
         result
     }
@@ -175,6 +174,7 @@ impl Avi {
         self.len > 1_800_000_000 || self.n >= self.s.fps * 3600
     }
     pub fn finish(mut self) -> io::Result<()> {
+        drop(self.buf);
         let end_of_pairs = header(self.s, 0, 4, 0).len() as u64 + self.len as u64 - 4;
         self.file.seek(SeekFrom::Start(end_of_pairs))?;
         self.file.write_all(b"idx1")?;
@@ -183,8 +183,23 @@ impl Avi {
             return Err(io::Error::other("simulated index error"));
         }
         self.file
-            .write_all(&(self.index.len() as u32).to_le_bytes())?;
-        self.file.write_all(&self.index)?;
+            .write_all(&(16 * self.lengths.len() as u32).to_le_bytes())?;
+        let mut offset = 4u32; // offsets are relative to the movi FourCC
+        let mut entry = [0u8; 16];
+        entry[4..8].copy_from_slice(&16u32.to_le_bytes());
+        for (i, len) in self.lengths.iter().copied().enumerate() {
+            let tag = if self.s.audio && i % 2 == 1 {
+                b"01wb"
+            } else {
+                b"00dc"
+            };
+            entry[..4].copy_from_slice(tag);
+            entry[8..12].copy_from_slice(&offset.to_le_bytes());
+            entry[12..].copy_from_slice(&len.to_le_bytes());
+            self.file.write_all(&entry)?;
+            offset += 8 + len + (len & 1);
+        }
+        debug_assert_eq!(offset, self.len);
         let end = self.file.stream_position()?;
         self.file.seek(SeekFrom::Start(0))?;
         self.file
@@ -225,5 +240,13 @@ fn partial_pairs_are_excluded_from_avi_index() {
         assert_eq!(value(48), 1);
         assert_eq!(&content[content.len() - 40..content.len() - 36], b"idx1");
         assert_eq!(value(content.len() - 36), 32);
+        let movi = content.windows(4).position(|s| s == b"movi").unwrap();
+        for (i, tag) in [b"00dc", b"01wb"].iter().enumerate() {
+            let entry = content.len() - 32 + i * 16;
+            let media = movi + value(entry + 8) as usize;
+            assert_eq!(&content[entry..entry + 4], *tag);
+            assert_eq!(&content[media..media + 4], *tag);
+            assert_eq!(value(entry + 12), value(media + 4));
+        }
     }
 }

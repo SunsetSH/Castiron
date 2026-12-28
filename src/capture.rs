@@ -331,6 +331,11 @@ pub unsafe fn image(s: &Surface, file: File, jpeg: bool) -> Res<()> {
 }
 pub unsafe fn shot(cfg: &Settings, r: Rect) -> Res<PathBuf> {
     let mut s = Surface::new(r.w, r.h)?;
+    #[cfg(feature = "diagnostics")]
+    if std::env::var_os("CASTIRON_SYNTHETIC").is_some() {
+        PatBlt(s.dc, 0, 0, s.w, s.h, WHITENESS);
+        return save_photo(cfg, &s);
+    }
     s.grab(r)?;
     save_photo(cfg, &s)
 }
@@ -492,6 +497,130 @@ pub unsafe fn cursor_test() -> Res<()> {
     }
     Ok(())
 }
+
+// Opt-in physical pointer check. Only the fixed test window's rectangle is
+// read. It never opens a writer or audio device, even with saved preferences.
+#[cfg(feature = "diagnostics")]
+pub unsafe fn cursor_soak() -> Res<()> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+    let cfg = Settings::defaults();
+    let title = wide("Castiron · 1.2");
+    let description=cfg.tr(
+        "Две проверки по 2 минуты. Двигайте стрелку над окном и текстом. Сравните режимы A и B.\n\nПрограмма читает область окна только в память. Не перекрывайте её другими окнами. Звук и запись в файл выключены. Esc завершает проверку.\n\nНачать?",
+        "Two 2-minute passes. Move the pointer over the window and the text. Compare A and B.\n\nOnly the test rectangle is read into memory. Keep it unobstructed. No files or audio. Esc stops the test.\n\nStart?");
+    if MessageBoxW(
+        0,
+        wide(description).as_ptr(),
+        title.as_ptr(),
+        MB_OKCANCEL | MB_ICONINFORMATION,
+    ) != IDOK
+    {
+        return Ok(());
+    }
+    let (w, h) = (
+        800.min(GetSystemMetrics(SM_CXSCREEN)),
+        450.min(GetSystemMetrics(SM_CYSCREEN)),
+    );
+    if w < 320 || h < 240 {
+        return Err("GDI · size".into());
+    }
+    let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    let window = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        wide("STATIC").as_ptr(),
+        title.as_ptr(),
+        WS_POPUP | WS_VISIBLE | 1 | 512,
+        x,
+        y,
+        w,
+        h,
+        0,
+        0,
+        0,
+        std::ptr::null(),
+    );
+    if window == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    struct Guard(HWND);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+    let _guard = Guard(window);
+    let tip = wide(cfg.tr(
+        "Проведите курсором по этой строке и верните его на фон",
+        "Move the pointer over this text, then back to the background",
+    ));
+    let edit = CreateWindowExW(
+        WS_EX_CLIENTEDGE,
+        wide("EDIT").as_ptr(),
+        tip.as_ptr(),
+        WS_CHILD | WS_VISIBLE | ES_READONLY as u32 | ES_CENTER as u32,
+        12,
+        h * 3 / 4,
+        w - 24,
+        42,
+        window,
+        0,
+        0,
+        std::ptr::null(),
+    );
+    if edit == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let region = Rect { x, y, w, h };
+    let start = Instant::now();
+    for (i, (label, div, fps)) in [("A", 1, 15), ("B", 2, 30)].into_iter().enumerate() {
+        let mut dst = Surface::new(w / div, h / div)?;
+        dst.layered = false;
+        dst.cursor_stage = 3;
+        let end = Duration::from_secs(120 * (i + 1) as u64);
+        let mut left = 0;
+        while start.elapsed() < end {
+            let tick = Instant::now();
+            let mut msg = std::mem::zeroed();
+            while PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+            let mut bounds: RECT = std::mem::zeroed();
+            if GetAsyncKeyState(VK_ESCAPE as i32) < 0
+                || IsWindowVisible(window) == 0
+                || GetWindowRect(window, &mut bounds) == 0
+                || (bounds.left, bounds.top, bounds.right, bounds.bottom) != (x, y, x + w, y + h)
+            {
+                return Ok(());
+            }
+            let remaining = end
+                .saturating_sub(start.elapsed())
+                .as_millis()
+                .div_ceil(1000);
+            if left != remaining {
+                left = remaining;
+                let label = format!(
+                    "{label}    {} × {}    {fps} fps    {left} s    Esc",
+                    dst.w, dst.h
+                );
+                SetWindowTextW(window, wide(&label).as_ptr());
+                UpdateWindow(window);
+            }
+            if start.elapsed() >= end {
+                break;
+            }
+            dst.grab(region)?;
+            GdiFlush();
+            std::thread::sleep(
+                Duration::from_micros(1_000_000 / fps).saturating_sub(tick.elapsed()),
+            );
+        }
+    }
+    Ok(())
+}
+
 pub struct Saved {
     pub path: PathBuf,
     pub parts: usize,
@@ -665,6 +794,14 @@ pub unsafe fn record_from(
         audio: s.audio || SYNTHETIC_AUDIO.with(|v| v.get()),
         ..s
     };
+    if c.mp4 {
+        mp4::libraries().map_err(|_| {
+            c.tr(
+                "Media Foundation недоступна. Выберите AVI",
+                "Media Foundation unavailable. Select AVI",
+            )
+        })?;
+    }
     let mut surface = Surface::new(s.w as _, s.h as _)?;
     let mut previous = Surface::new(s.w as _, s.h as _)?;
     let mut mixer = audio::Mixer::open(c.sound, c.mic)?;
@@ -964,5 +1101,48 @@ fn cursor_frames() {
             mp4.finish().unwrap();
         }
         CoUninitialize();
+    }
+}
+
+#[test]
+fn unavailable_mp4_does_not_affect_avi_or_png() {
+    unsafe {
+        let mut cfg = Settings::defaults();
+        cfg.en = true;
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/samples/no-mf")
+            .join(std::process::id().to_string());
+        cfg.dirs = [dir.clone(), dir.clone()];
+        let count = || dir.read_dir().map(|files| files.count()).unwrap_or(0);
+        let before = count();
+        let r = Rect {
+            x: 0,
+            y: 0,
+            w: 320,
+            h: 240,
+        };
+        let record = |cfg: &Settings| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(()).unwrap();
+            record_from(cfg, r, rx, 0, |s| {
+                PatBlt(s.dc, 0, 0, s.w, s.h, WHITENESS);
+                Ok(())
+            })
+        };
+        mp4::SIMULATE_MISSING.with(|v| v.set(true));
+        cfg.mp4 = true;
+        assert!(record(&cfg)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Media Foundation"));
+        assert_eq!(count(), before);
+        cfg.mp4 = false;
+        assert!(record(&cfg).unwrap().path.is_file());
+        let image = Surface::new(320, 240).unwrap();
+        assert!(save_photo(&cfg, &image).unwrap().is_file());
+        assert_eq!(count(), before + 2);
+        mp4::SIMULATE_MISSING.with(|v| v.set(false));
     }
 }

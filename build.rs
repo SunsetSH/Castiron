@@ -21,12 +21,20 @@ fn main() {
     }
     ico.extend([0; 128]);
     std::fs::write(out.join("app.ico"), ico).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    let numeric = format!(
+        "{},{},{},0",
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH")
+    );
     std::fs::write(
         out.join("app.rc"),
-        r#"1 ICON "app.ico"
+        format!(
+            r#"1 ICON "app.ico"
 1 VERSIONINFO
-FILEVERSION 1,2,0,0
-PRODUCTVERSION 1,2,0,0
+FILEVERSION {numeric}
+PRODUCTVERSION {numeric}
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -35,16 +43,17 @@ BEGIN
  BLOCK "040904b0"
  BEGIN
  VALUE "FileDescription", "Castiron Screen Recorder"
- VALUE "FileVersion", "1.2.0"
+ VALUE "FileVersion", "{version}"
  VALUE "ProductName", "Castiron"
- VALUE "ProductVersion", "1.2.0"
+ VALUE "ProductVersion", "{version}"
  END
  END
  BLOCK "VarFileInfo"
  BEGIN
  VALUE "Translation", 0x409, 1200
  END
-END"#,
+END"#
+        ),
     )
     .unwrap();
     let dir =

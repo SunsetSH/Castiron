@@ -27,16 +27,44 @@ impl Drop for Mf {
         }
     }
 }
-unsafe fn module(name: &str) -> Res<isize> {
-    let path = std::env::var("SystemRoot")? + "\\System32\\" + name;
-    let mut h = GetModuleHandleW(wide(&path).as_ptr());
-    if h == 0 {
-        h = LoadLibraryW(wide(&path).as_ptr())
-    }
-    if h == 0 {
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SIMULATE_MISSING:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+
+// Hold one reference to each DLL until process exit. Probe before opening
+// the audio devices or reserving a filename; never load these DLLs for AVI.
+pub(crate) unsafe fn libraries() -> Res<(isize, isize)> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    #[cfg(test)]
+    if SIMULATE_MISSING.with(|v| v.get()) {
         return Err("Media Foundation".into());
     }
-    Ok(h)
+    static DLLS: OnceLock<Option<(isize, isize)>> = OnceLock::new();
+    DLLS.get_or_init(|| {
+        let mut root = [0u16; 260];
+        let n = GetSystemDirectoryW(root.as_mut_ptr(), root.len() as u32) as usize;
+        if n == 0 || n >= root.len() {
+            return None;
+        }
+        let load = |name: &str| {
+            let mut path = root[..n].to_vec();
+            path.extend(wide(name));
+            LoadLibraryW(path.as_ptr())
+        };
+        let platform = load("\\mfplat.dll");
+        if platform == 0 {
+            return None;
+        }
+        let writer = load("\\mfreadwrite.dll");
+        if writer == 0 {
+            windows_sys::Win32::Foundation::FreeLibrary(platform);
+            return None;
+        }
+        Some((platform, writer))
+    })
+    .ok_or_else(|| "Media Foundation".into())
 }
 pub struct Mp4 {
     writer: IMFSinkWriter,
@@ -50,8 +78,7 @@ pub struct Mp4 {
 }
 impl Mp4 {
     pub unsafe fn new(path: &str, s: Spec) -> Res<Self> {
-        let plat = module("mfplat.dll")?;
-        let rw = module("mfreadwrite.dll")?;
+        let (plat, rw) = libraries()?;
         macro_rules! procaddr {
             ($h:expr,$name:literal,$ty:ty) => {
                 transmute::<unsafe extern "system" fn() -> isize, $ty>(
@@ -196,6 +223,9 @@ impl Mp4 {
         // Each changed frame gets fresh storage. Never modify a submitted buffer.
         if !repeat || self.yuv.is_none() {
             let _timer = crate::metrics::timer(crate::metrics::CONVERT);
+            // Drop our previous reference before allocating the next frame.
+            // Samples still queued in MF hold their own references.
+            self.yuv = None;
             self.yuv = Some(self.buffer((self.s.w * self.s.h * 3 / 2) as usize, |dst| {
                 nv12(px, dst, self.s.w as usize)
             })?);
@@ -223,25 +253,28 @@ impl Mp4 {
     }
 }
 fn nv12(px: &[u8], out: &mut [u8], w: usize) {
-    let n = px.len() / 4;
-    let (y, uv) = out.split_at_mut(n);
-    for (v, c) in y.iter_mut().zip(px.chunks_exact(4)) {
-        *v = 16 + ((25 * c[0] as u32 + 129 * c[1] as u32 + 66 * c[2] as u32 + 128) >> 8) as u8;
-    }
-    for row in (0..n / w).step_by(2) {
-        for x in (0..w).step_by(2) {
-            let i = (row * w + x) * 4;
-            let avg = |k: usize| {
-                (px[i + k] as i32
-                    + px[i + 4 + k] as i32
-                    + px[i + 4 * w + k] as i32
-                    + px[i + 4 * w + 4 + k] as i32)
-                    >> 2
-            };
+    let (y, uv) = out.split_at_mut(px.len() / 4);
+    // Adjacent scanlines stay in cache while both luma and chroma are computed.
+    for ((bgra, luma), chroma) in px
+        .chunks_exact(w * 8)
+        .zip(y.chunks_exact_mut(w * 2))
+        .zip(uv.chunks_exact_mut(w))
+    {
+        // The largest weighted sum, including rounding, fits in 16 bits.
+        for (v, c) in luma.iter_mut().zip(bgra.chunks_exact(4)) {
+            *v = 16 + ((25 * c[0] as u16 + 129 * c[1] as u16 + 66 * c[2] as u16 + 128) >> 8) as u8;
+        }
+        let (top, bottom) = bgra.split_at(w * 4);
+        for ((a, b), pair) in top
+            .chunks_exact(8)
+            .zip(bottom.chunks_exact(8))
+            .zip(chroma.chunks_exact_mut(2))
+        {
+            let avg =
+                |k: usize| (a[k] as i32 + a[4 + k] as i32 + b[k] as i32 + b[4 + k] as i32) >> 2;
             let (b, g, r) = (avg(0), avg(1), avg(2));
-            let j = row / 2 * w + x;
-            uv[j] = (128 + ((112 * b - 74 * g - 38 * r + 128) >> 8)) as u8;
-            uv[j + 1] = (128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)) as u8;
+            pair[0] = (128 + ((112 * b - 74 * g - 38 * r + 128) >> 8)) as u8;
+            pair[1] = (128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)) as u8;
         }
     }
 }

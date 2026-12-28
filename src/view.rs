@@ -159,35 +159,54 @@ impl View {
             _ => self.c.jpeg as _,
         }
     }
-    pub fn items(&self) -> Vec<Item> {
-        let mut v = vec![];
-        let mut add = |id, x, y, w, h| v.push(Item { id, x, y, w, h });
-        add(0, 24, 64, 78, 40);
-        add(1, 116, 64, 110, 40);
-        add(2, 440, 66, 56, 30);
-        if self.settings {
-            for i in 0..2 {
-                let y = 124 + i * 54;
-                let k = i as usize;
-                add(10 + k * 2, 137, y, 309, 38);
-                add(11 + k * 2, 456, y, 40, 38);
-                add(14 + k, 260, 252 + i * 52, 236, 38);
-            }
+    // Hit-testing is performed on every mouse move. Keep both layouts static
+    // and share their order with painting and keyboard navigation.
+    pub fn items(&self) -> impl DoubleEndedIterator<Item = Item> + Clone {
+        const fn item(id: usize, x: i32, y: i32, w: i32, h: i32) -> Item {
+            Item { id, x, y, w, h }
+        }
+        const TABS: &[Item] = &[
+            item(0, 24, 64, 78, 40),
+            item(1, 116, 64, 110, 40),
+            item(2, 440, 66, 56, 30),
+        ];
+        const SETTINGS: &[Item] = &[
+            item(10, 137, 124, 309, 38),
+            item(11, 456, 124, 40, 38),
+            item(14, 260, 252, 236, 38),
+            item(12, 137, 178, 309, 38),
+            item(13, 456, 178, 40, 38),
+            item(15, 260, 304, 236, 38),
+        ];
+        const CAPTURE: &[Item] = &[
+            item(3, 180, 120, 316, 37),
+            item(4, 180, 168, 316, 37),
+            item(5, 112, 216, 114, 37),
+            item(6, 382, 216, 114, 37),
+            item(7, 24, 274, 233, 38),
+            item(8, 270, 274, 226, 38),
+            item(9, 24, 314, 472, 38),
+        ];
+        const ACTIONS: &[Item] = &[item(16, 24, 382, 233, 53), item(17, 270, 382, 226, 53)];
+        let page = if self.settings { SETTINGS } else { CAPTURE };
+        TABS.iter()
+            .chain(page)
+            .copied()
+            .chain(self.enabled(18).then_some(item(18, 351, 351, 145, 27)))
+            .chain(ACTIONS.iter().copied())
+    }
+    pub fn next_focus(&self, reverse: bool) -> usize {
+        fn advance(mut ids: impl Iterator<Item = usize> + Clone, current: usize) -> usize {
+            let first = ids.clone().next().unwrap_or(NONE);
+            ids.find(|&id| id == current);
+            ids.next().unwrap_or(first)
+        }
+        let ids = self.items().filter(|b| self.enabled(b.id)).map(|b| b.id);
+        if reverse {
+            advance(ids.rev(), self.focus)
         } else {
-            add(3, 180, 120, 316, 37);
-            add(4, 180, 168, 316, 37);
-            add(5, 112, 216, 114, 37);
-            add(6, 382, 216, 114, 37);
-            add(7, 24, 274, 233, 38);
-            add(8, 270, 274, 226, 38);
-            add(9, 24, 314, 472, 38);
+            advance(ids, self.focus)
         }
-        if self.last.is_some() && !self.active && !self.shooting {
-            add(18, 351, 351, 145, 27);
-        }
-        add(16, 24, 382, 233, 53);
-        add(17, 270, 382, 226, 53);
-        v
     }
     pub fn enabled(&self, id: usize) -> bool {
         if id == 18 {

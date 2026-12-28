@@ -25,6 +25,38 @@ thread_local! {
  static CANVAS:RefCell<Option<Surface>>=const{RefCell::new(None)};
  static TRAY_RESET:std::cell::Cell<u32>=const{std::cell::Cell::new(0)};
 }
+const WINDOW_STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+
+fn client_size(dpi: i32, work: RECT, border: (i32, i32)) -> (i32, i32) {
+    let available_w = (work.right - work.left - border.0 - 8).max(1);
+    let available_h = (work.bottom - work.top - border.1 - 8).max(1);
+    let scale = dpi
+        .max(64)
+        .min(available_w * 96 / W)
+        .min(available_h * 96 / H)
+        .max(1);
+    (W * scale / 96, H * scale / 96)
+}
+
+unsafe fn window_size(dpi: i32, work: RECT) -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    let mut bounds: RECT = zeroed();
+    let user = GetModuleHandleW(wide("user32.dll").as_ptr());
+    let adjusted =
+        GetProcAddress(user, b"AdjustWindowRectExForDpi\0".as_ptr()).is_some_and(|addr| {
+            let adjust: unsafe extern "system" fn(*mut RECT, u32, i32, u32, u32) -> i32 =
+                std::mem::transmute(addr);
+            adjust(&mut bounds, WINDOW_STYLE, 0, 0, dpi as u32) != 0
+        });
+    if !adjusted {
+        bounds = zeroed();
+        AdjustWindowRect(&mut bounds, WINDOW_STYLE, 0);
+    }
+    let border = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+    let (w, h) = client_size(dpi, work, border);
+    (w, h, w + border.0, h + border.1)
+}
+
 unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
     match msg {
         WM_PAINT => {
@@ -39,6 +71,28 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             0
         }
         WM_ERASEBKGND => 1,
+        WM_DPICHANGED if l != 0 => {
+            // lParam is owned by Windows and expires when this callback returns.
+            let proposed = *(l as *const RECT);
+            let mut info: MONITORINFO = zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(
+                MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST),
+                &mut info,
+            ) != 0
+            {
+                let work = info.rcWork;
+                let (_, _, ww, hh) = window_size((w & 65535) as i32, work);
+                let x = proposed
+                    .left
+                    .clamp(work.left, (work.right - ww).max(work.left));
+                let y = proposed
+                    .top
+                    .clamp(work.top, (work.bottom - hh).max(work.top));
+                SetWindowPos(h, 0, x, y, ww, hh, SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
@@ -47,9 +101,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
             PostMessageW(h, EXIT, 0, 0);
             0
         }
-        WM_MOUSEMOVE | LEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_SYSKEYDOWN
-        | WM_HOTKEY | WM_TIMER | WM_KILLFOCUS | WM_DISPLAYCHANGE | TRAY | FINISHED | STARTED
-        | EXIT | LOW_SPACE => {
+        WM_SIZE | WM_MOUSEMOVE | LEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN
+        | WM_SYSKEYDOWN | WM_HOTKEY | WM_TIMER | WM_KILLFOCUS | WM_DISPLAYCHANGE | TRAY
+        | FINISHED | STARTED | EXIT | LOW_SPACE => {
             if msg == WM_SYSKEYDOWN && w == VK_F4 as usize {
                 return DefWindowProcW(h, msg, w, l);
             }
@@ -275,6 +329,9 @@ impl App {
         self.restore();
         if let Some(j) = job {
             match j.join().unwrap_or_else(|_| Err("Castiron".into())) {
+                // A concurrent screenshot may finish after the video. Keep
+                // "Show file" and the completion status on the recording.
+                Ok(_) if !video && !self.v.active && self.v.last.is_some() => {}
                 Ok(saved) => {
                     let c = &self.v.c;
                     let name = saved.path.file_name().unwrap_or_default().to_string_lossy();
@@ -359,7 +416,7 @@ impl App {
             }
             2 => self.v.c.en = !self.v.c.en,
             3..=6 => {
-                let b = self.v.items().into_iter().find(|b| b.id == id).unwrap();
+                let b = self.v.items().find(|b| b.id == id).unwrap();
                 let menu = CreatePopupMenu();
                 let n = self.v.choice(id) as u32;
                 let options = self.v.options(id);
@@ -501,20 +558,7 @@ impl App {
             return Ok(());
         }
         if k == 9 {
-            let items = self
-                .v
-                .items()
-                .into_iter()
-                .filter(|b| self.v.enabled(b.id))
-                .collect::<Vec<_>>();
-            let n = items.len();
-            let i = items.iter().position(|b| b.id == self.v.focus);
-            self.v.focus = items[if down(VK_SHIFT) {
-                (i.unwrap_or(0) + n - 1) % n
-            } else {
-                i.map_or(0, |x| (x + 1) % n)
-            }]
-            .id;
+            self.v.focus = self.v.next_focus(down(VK_SHIFT));
             self.v.edit = NONE;
             return Ok(());
         }
@@ -565,14 +609,18 @@ impl App {
     unsafe fn event(&mut self, msg: u32, w: usize, l: isize) -> Res<()> {
         let x = (l as i16 as i32) * W / self.w;
         let y = ((l >> 16) as i16 as i32) * H / self.height;
-        let hit = || {
-            self.v
-                .items()
-                .into_iter()
-                .find(|b| b.hit(x, y))
-                .map_or(NONE, |b| b.id)
-        };
+        let hit = || self.v.items().find(|b| b.hit(x, y)).map_or(NONE, |b| b.id);
         match msg {
+            WM_SIZE if w != SIZE_MINIMIZED as usize => {
+                let (width, height) = (l as u16 as i32, (l >> 16) as u16 as i32);
+                if width == 0 || height == 0 || (self.w, self.height) == (width, height) {
+                    return Ok(());
+                }
+                let canvas = Surface::new(width, height)?;
+                CANVAS.with(|slot| slot.replace(Some(canvas)));
+                self.w = width;
+                self.height = height;
+            }
             WM_MOUSEMOVE | LEAVE => {
                 let id = if msg == LEAVE { NONE } else { hit() };
                 if id == self.v.hover {
@@ -675,7 +723,7 @@ impl App {
                     .as_ref()
                     .and_then(|r| r.resolve(&self.v.monitors))
                     .is_some();
-                if !self.v.region_available || self.v.c.screen >= self.v.monitors.len() {
+                if self.v.c.screen >= self.v.monitors.len() {
                     self.v.c.screen = 0;
                 }
             }
@@ -729,6 +777,10 @@ pub unsafe fn run() -> Res<()> {
         }
     }
     #[cfg(feature = "diagnostics")]
+    if std::env::args_os().any(|s| s == "--cursor-soak") {
+        return capture::cursor_soak();
+    }
+    #[cfg(feature = "diagnostics")]
     if std::env::args_os().any(|s| s == "--cursor-test")
         || std::env::current_exe()
             .ok()
@@ -757,7 +809,7 @@ pub unsafe fn run() -> Res<()> {
     if RegisterClassW(&class) == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    let style = WINDOW_STYLE;
     let dc = GetDC(0);
     let dpi = GetDeviceCaps(dc, LOGPIXELSX as _);
     ReleaseDC(0, dc);
@@ -768,19 +820,7 @@ pub unsafe fn run() -> Res<()> {
         bottom: GetSystemMetrics(SM_CYSCREEN),
     };
     SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0);
-    let scale = dpi
-        .min((area.bottom - area.top - 60) * 96 / H)
-        .min((area.right - area.left - 24) * 96 / W)
-        .max(64);
-    let (w, height) = (W * scale / 96, H * scale / 96);
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: w,
-        bottom: height,
-    };
-    AdjustWindowRect(&mut rect, style, 0);
-    let (ww, hh) = (rect.right - rect.left, rect.bottom - rect.top);
+    let (w, height, ww, hh) = window_size(dpi, area);
     let h = CreateWindowExW(
         0,
         name.as_ptr(),
@@ -848,29 +888,7 @@ pub unsafe fn run() -> Res<()> {
 #[test]
 fn stop_events_are_idempotent() {
     unsafe {
-        let mut app = App {
-            display_changed: false,
-            h: 0,
-            v: View::new(
-                Settings::defaults(),
-                vec![Rect {
-                    x: 0,
-                    y: 0,
-                    w: 800,
-                    h: 600,
-                }],
-            ),
-            w: W,
-            height: H,
-            pressed: NONE,
-            video: None,
-            photo: None,
-            stop: None,
-            started: None,
-            hidden: true,
-            exit: false,
-            photo_error: None,
-        };
+        let mut app = test_app();
         app.v.active = true;
         app.v.shooting = true;
         for (message, w, l) in [
@@ -887,5 +905,176 @@ fn stop_events_are_idempotent() {
             assert_eq!(rx.try_iter().count(), 1);
         }
         assert!(app.exit);
+    }
+}
+
+#[cfg(test)]
+fn test_app() -> App {
+    App {
+        display_changed: false,
+        h: 0,
+        v: View::new(
+            Settings::defaults(),
+            vec![Rect {
+                x: 0,
+                y: 0,
+                w: 800,
+                h: 600,
+            }],
+        ),
+        w: W,
+        height: H,
+        pressed: NONE,
+        video: None,
+        photo: None,
+        stop: None,
+        started: None,
+        hidden: true,
+        exit: false,
+        photo_error: None,
+    }
+}
+
+#[test]
+fn dpi_and_navigation() {
+    unsafe {
+        let mut a = test_app();
+        let area = RECT {
+            left: -800,
+            top: 0,
+            right: 0,
+            bottom: 560,
+        };
+        for en in [true, false] {
+            a.v.c.en = en;
+            for dpi in [96, 144, 192] {
+                let (w, h, ww, hh) = window_size(dpi, area);
+                assert!(ww <= 800 && hh <= 560);
+                for (width, height) in [(w, h), (W * dpi / 96, H * dpi / 96)] {
+                    let dims = width as isize | ((height as isize) << 16);
+                    a.event(WM_SIZE, 0, dims).unwrap();
+                    assert_eq!((a.w, a.height), (width, height));
+                    a.event(WM_SIZE, SIZE_MINIMIZED as usize, 0).unwrap();
+                    assert_eq!((a.w, a.height), (width, height));
+                    for tab in [1, 0] {
+                        let button = a.v.items().find(|b| b.id == tab).unwrap();
+                        let x = (button.x + button.w / 2) * width / W;
+                        let y = (button.y + button.h / 2) * height / H;
+                        let pt = x as isize | ((y as isize) << 16);
+                        a.event(WM_MOUSEMOVE, 0, pt).unwrap();
+                        assert_eq!(a.v.hover, tab);
+                        a.v.focus = tab;
+                        a.event(WM_KEYDOWN, VK_RETURN as usize, 0).unwrap();
+                        assert_eq!(a.v.settings, tab == 1);
+                    }
+                }
+            }
+        }
+        CANVAS.with(|slot| slot.replace(None));
+    }
+}
+
+#[test]
+fn late_screenshot_keeps_video_action() {
+    unsafe {
+        let mut app = test_app();
+        app.hidden = false;
+        app.v.shooting = true;
+        app.v.last = Some("video.mp4".into());
+        app.v.status = "video.mp4".into();
+        app.photo = Some(thread::spawn(|| {
+            Ok(Saved {
+                path: "shot.png".into(),
+                parts: 1,
+            })
+        }));
+        app.finished(false);
+        assert!(!app.v.shooting);
+        assert_eq!(app.v.last, Some("video.mp4".into()));
+        assert_eq!(app.v.status, "video.mp4");
+    }
+}
+
+// Run in a separate process. Windows dispatches real worker notifications to
+// an invisible window. Neither global input nor the desktop is sampled.
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+#[ignore = "temporarily registers F8 and a tray icon; synthetic media only"]
+fn synthetic_shell_session() {
+    unsafe {
+        assert_eq!(std::env::var("CASTIRON_SYNTHETIC").as_deref(), Ok("1"));
+        let root = std::env::current_dir().unwrap().join("target/shell-test");
+        for mode in 0..4 {
+            let mut a = test_app();
+            a.hidden = false;
+            a.v.monitors = screens();
+            a.v.c.mp4 = mode % 2 == 1;
+            a.v.c.en = mode >= 2;
+            a.v.c.dirs = [root.clone(), root.clone()];
+            assert!(!a.v.c.mic && !a.v.c.sound);
+            let h = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                W,
+                H,
+                0,
+                0,
+                0,
+                null(),
+            );
+            assert_ne!(h, 0);
+            a.h = h;
+            let occupied = RegisterHotKey(h, 3, MOD_NOREPEAT, VK_F8 as u32) != 0;
+            let conflict = !register(h, 0, VK_F8 as u32);
+            if occupied {
+                UnregisterHotKey(h, 3);
+            }
+            if !conflict {
+                UnregisterHotKey(h, 1);
+            }
+            assert!(conflict);
+            a.v.registered[0] = false;
+            a.event(WM_HOTKEY, 1, 0).unwrap();
+            assert!(a.v.active && tray(h, NIM_MODIFY, a.v.c.en));
+            if mode > 0 {
+                a.event(WM_HOTKEY, 2, 0).unwrap();
+                assert!(a.v.shooting);
+            }
+            match mode {
+                0 => a.event(WM_HOTKEY, 1, 0),
+                1 => a.event(TRAY, 0, WM_LBUTTONUP as isize),
+                2 => a.event(EXIT, 0, 0),
+                _ => a.event(WM_DISPLAYCHANGE, 0, 0),
+            }
+            .unwrap();
+            assert!(a.v.closing);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while a.v.active || a.v.shooting {
+                assert!(Instant::now() < deadline);
+                let mut msg = zeroed();
+                if PeekMessageW(&mut msg, h, WM_APP, WM_APP + 5, PM_REMOVE) != 0 {
+                    a.event(msg.message, msg.wParam, msg.lParam).unwrap();
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert_eq!(a.exit, mode == 2);
+            assert_eq!(a.display_changed, mode == 3);
+            let path = a.v.last.unwrap();
+            assert!(path.is_file());
+            assert_eq!(
+                path.extension().unwrap(),
+                if a.v.c.mp4 { "mp4" } else { "avi" }
+            );
+            if a.exit {
+                assert_eq!(IsWindow(h), 0);
+            } else {
+                DestroyWindow(h);
+            }
+        }
     }
 }

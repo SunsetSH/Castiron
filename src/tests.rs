@@ -145,7 +145,15 @@ fn geometry_and_navigation() {
         let mut v = View::new(c, vec![r]);
         for page in [true, false] {
             v.settings = page;
-            let items = v.items();
+            let items: Vec<_> = v.items().collect();
+            v.focus = NONE;
+            for b in &items {
+                v.focus = v.next_focus(false);
+                assert_eq!(v.focus, b.id);
+            }
+            assert_eq!(v.next_focus(false), items[0].id);
+            v.focus = items[0].id;
+            assert_eq!(v.next_focus(true), items.last().unwrap().id);
             for item in &items {
                 assert!(item.x >= 0 && item.y >= 0 && item.x + item.w <= W && item.y + item.h <= H);
                 assert_eq!(
@@ -372,6 +380,13 @@ fn profile_recording() {
             )
         };
         let mode = std::env::var("PROFILE_CASE").unwrap();
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        eprintln!(
+            "avx2={} threads={} arch={}",
+            std::is_x86_feature_detected!("avx2"),
+            std::thread::available_parallelism().map_or(0, usize::from),
+            std::env::consts::ARCH
+        );
         let mut c = Settings::defaults();
         let simulated = std::env::var("PROFILE_AUDIO").as_deref() == Ok("click");
         SYNTHETIC_AUDIO.with(|v| v.set(simulated));
@@ -486,6 +501,8 @@ fn profile_recording() {
         metrics::STATS.with(|stats|{
             let mut st=stats.borrow_mut();
             eprintln!("scene={scene} wall_ms={} cpu_ms={used} captures={n} frames={} late={} static={} file_ms={} peak_private_KiB={peak_private} bytes={} parts={}",actual.as_millis(),st.frames,st.late,st.unchanged,st.frames*1000/spec.fps as u64,file.path.metadata().unwrap().len(),file.parts);
+            eprintln!("late_percent={:.3} economy_limit={}",st.late as f64*100.0/st.frames.max(1) as f64,
+                if st.late*100<=st.frames{"PASS"}else{"FAIL"});
             for (label,v) in ["startup","grab","convert","write","finish"].iter().zip(st.timings.iter_mut()){
                 if v.is_empty(){continue}
                 v.sort_unstable();
