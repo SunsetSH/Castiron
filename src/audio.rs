@@ -637,6 +637,7 @@ fn lost_device_finalizes_both_containers() {
     for id in [1, 2] {
         for mp4 in [false, true] {
             let mut cfg = Settings::defaults();
+            cfg.fps = 15;
             cfg.sound = true;
             cfg.mic = true;
             cfg.en = true;

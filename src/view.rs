@@ -8,6 +8,16 @@ const FIELD: u32 = 0x302e2c;
 const LINE: u32 = 0x49443f;
 pub const W: i32 = 520;
 pub const H: i32 = 458;
+const FIELD_X: i32 = 134;
+const RIGHT: i32 = W - 24;
+const RIGHT_X: i32 = 408;
+const RIGHT_LABEL: i32 = 332;
+const LEFT_WIDTH: i32 = RIGHT_LABEL - 14 - FIELD_X;
+const FIELD_H: i32 = 32;
+const ROW_1: i32 = 114;
+const ROW_2: i32 = ROW_1 + 38;
+const ROW_3: i32 = ROW_2 + 38;
+const ROW_4: i32 = ROW_3 + 38;
 pub const NONE: usize = 99;
 #[derive(Clone, Copy)]
 pub struct Item {
@@ -55,12 +65,27 @@ pub struct View {
     pub registered: [bool; 2],
     pub region_available: bool,
     pub status: String,
+    pub mb_min: u64,
+    last_avi: Option<(Spec, u64)>,
+    pub delayed: bool,
+    pub low_space: Option<u64>,
     pub last: Option<std::path::PathBuf>,
 }
 impl View {
     pub fn new(mut c: Settings, monitors: Vec<Rect>) -> Self {
         if c.screen >= monitors.len() {
+            c.short_side = 0;
             c.screen = 0
+        }
+        if let Some(r) = c
+            .region
+            .as_ref()
+            .map(|sel| &sel.area)
+            .or_else(|| monitors.get(c.screen))
+        {
+            if c.short_side >= r.w.min(r.h).max(0) as u32 {
+                c.short_side = 0;
+            }
         }
         let region_available = c
             .region
@@ -82,8 +107,138 @@ impl View {
             tip: false,
             registered: [true, true],
             status: String::new(),
+            mb_min: 0,
+            last_avi: None,
+            delayed: false,
+            low_space: None,
             last: None,
         }
+    }
+    pub fn select_source(&mut self, screen: usize, area: Option<region::Selection>) {
+        if self.c.screen != screen || self.c.region.is_some() || area.is_some() {
+            self.c.short_side = 0;
+        }
+        if area.is_none() && self.c.region.is_some() {
+            self.c.last_region = self.c.region.take();
+        }
+        self.c.screen = screen;
+        self.region_available = area.is_some();
+        self.c.region = area;
+    }
+    fn source(&self) -> Rect {
+        self.c
+            .region
+            .as_ref()
+            .map(|s| s.area)
+            .or_else(|| self.monitors.get(self.c.screen).copied())
+            .unwrap_or(Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            })
+    }
+    pub fn sizes(&self) -> impl Iterator<Item = u32> {
+        let r = self.source();
+        video::sizes(r.w.max(0) as u32, r.h.max(0) as u32)
+    }
+    fn resolution(&self, limit: u32) -> String {
+        let r = self.source();
+        let s = self.c.spec_at(r, limit);
+        let prefix = if limit != 0 {
+            ""
+        } else if (s.w, s.h) != (r.w as u32, r.h as u32) {
+            self.c.tr("Дополнено · ", "Padded · ")
+        } else {
+            self.c.tr("Исходное · ", "Native · ")
+        };
+        format!("{prefix}{} × {}", s.w, s.h)
+    }
+    pub fn update_rate(&mut self, rate: u64, late: isize) {
+        self.mb_min = rate;
+        self.delayed = late >= 2;
+        if !self.c.mp4 {
+            self.last_avi = Some((self.c.spec(self.source()), rate));
+        }
+    }
+    pub fn info(&self) -> String {
+        let c = &self.c;
+        if let Some(left) = self.low_space {
+            return format!(
+                "{} {left} {}",
+                c.tr(
+                    "Мало места. До остановки около",
+                    "Low disk space. Stopping in about"
+                ),
+                c.tr("с", "s")
+            );
+        }
+        if !self.status.is_empty() || self.settings {
+            return self.status.clone();
+        }
+        if c.region.is_some() && !self.region_available {
+            return c.tr("Выберите область заново", "Select area again").into();
+        }
+        let s = c.spec(self.source());
+        let rate = if self.active && self.mb_min != 0 {
+            self.mb_min
+        } else if c.mp4 {
+            video::mb_min(video::target_bytes(s.bitrate, s.audio))
+        } else {
+            self.last_avi
+                .filter(|(spec, _)| *spec == s)
+                .map_or(0, |(_, rate)| rate)
+        };
+        let high = s.fps == 60 || u64::from(s.w) * u64::from(s.h) >= 3840 * 2160;
+        let mut text = if rate == 0 && !self.active && !high && !self.enabled(18) {
+            c.tr(
+                "Оценка после старта  ·  Для небольших файлов выберите MP4",
+                "Estimate after start  ·  Choose MP4 for smaller files",
+            )
+            .into()
+        } else if rate > 0 {
+            format!("≈ {rate} {}", c.tr("МБ/мин", "MB/min"))
+        } else if high && self.enabled(18) {
+            c.tr("Оценка при записи", "Estimate during capture").into()
+        } else {
+            c.tr(
+                "Оценка после начала записи",
+                "Estimate available after recording starts",
+            )
+            .into()
+        };
+        if self.delayed && self.enabled(18) {
+            return c
+                .tr(
+                    "Повторы. Снизьте частоту или размер кадра",
+                    "Frames repeated. Lower FPS or resolution",
+                )
+                .into();
+        }
+        if self.delayed {
+            text.push_str(c.tr(
+                "  ·  Снизьте частоту или уменьшите область",
+                "  ·  Lower FPS or select a smaller area",
+            ));
+        } else if high {
+            text.push_str(c.tr("  ·  Высокая нагрузка", "  ·  High CPU load"));
+        }
+        text
+    }
+    fn quality_label(&self, quality: video::Quality) -> &'static str {
+        use video::Quality::*;
+        match quality {
+            Economy => self.c.tr("Экономное", "Economy"),
+            Balanced => self.c.tr("Сбалансированное", "Balanced"),
+            Excellent => self.c.tr("Отличное", "Excellent"),
+        }
+    }
+    fn mp4_estimate(&self, quality: video::Quality) -> String {
+        let spec = self
+            .c
+            .video_spec(self.source(), self.c.short_side, quality, true);
+        let mb = video::mb_min(video::target_bytes(spec.bitrate, spec.audio));
+        format!("≈ {mb} {}", self.c.tr("МБ/мин", "MB/min"))
     }
     pub fn options(&self, id: usize) -> Vec<String> {
         let c = &self.c;
@@ -119,26 +274,23 @@ impl View {
                 }
                 items
             }
-            4 => PROFILE_ORDER
+            4 => self.sizes().map(|v| self.resolution(v)).collect(),
+            20 => video::FPS.iter().map(u32::to_string).collect(),
+            21 => video::Quality::ALL
                 .iter()
-                .map(|&i| {
-                    let p = PROFILES[i];
-                    let r = c
-                        .region
-                        .as_ref()
-                        .map_or(self.monitors[c.screen], |r| r.area);
-                    let s = c.profile_spec(r, i);
-                    format!(
-                        "{} · {} × {} · {} {}",
-                        c.tr(p.0, p.1),
-                        s.w,
-                        s.h,
-                        s.fps,
-                        c.tr("к/с", "FPS")
-                    )
+                .map(|&q| {
+                    let name = self.quality_label(q);
+                    if c.mp4 {
+                        format!("{name}  ·  {}", self.mp4_estimate(q))
+                    } else {
+                        name.to_owned()
+                    }
                 })
                 .collect(),
-            5 => vec!["AVI".into(), "MP4".into()],
+            5 => vec![
+                "AVI  ·  MJPEG".into(),
+                format!("MP4  ·  {}", self.mp4_estimate(c.quality)),
+            ],
             _ => vec!["PNG".into(), "JPG".into()],
         }
     }
@@ -151,10 +303,18 @@ impl View {
                     self.c.screen
                 }
             }
-            4 => PROFILE_ORDER
-                .iter()
-                .position(|&v| v == self.c.quality)
+            4 => self
+                .sizes()
+                .position(|v| v == self.c.short_side)
                 .unwrap_or(0),
+            21 => video::Quality::ALL
+                .iter()
+                .position(|&q| q == self.c.quality)
+                .unwrap(),
+            20 => video::FPS
+                .iter()
+                .position(|&v| v == self.c.fps)
+                .unwrap_or(3),
             5 => self.c.mp4 as _,
             _ => self.c.jpeg as _,
         }
@@ -179,13 +339,16 @@ impl View {
             item(15, 260, 304, 236, 38),
         ];
         const CAPTURE: &[Item] = &[
-            item(3, 180, 120, 316, 37),
-            item(4, 180, 168, 316, 37),
-            item(5, 112, 216, 114, 37),
-            item(6, 382, 216, 114, 37),
+            item(3, FIELD_X, ROW_1, RIGHT - FIELD_X, FIELD_H),
+            item(4, FIELD_X, ROW_2, RIGHT - FIELD_X, FIELD_H),
+            item(21, FIELD_X, ROW_3, LEFT_WIDTH, FIELD_H),
+            item(20, RIGHT_X, ROW_3, RIGHT - RIGHT_X, FIELD_H),
+            item(5, FIELD_X, ROW_4, LEFT_WIDTH, FIELD_H),
+            item(6, RIGHT_X, ROW_4, RIGHT - RIGHT_X, FIELD_H),
             item(7, 24, 274, 233, 38),
             item(8, 270, 274, 226, 38),
-            item(9, 24, 314, 472, 38),
+            item(9, 24, 314, 233, 38),
+            item(19, 270, 314, 226, 38),
         ];
         const ACTIONS: &[Item] = &[item(16, 24, 382, 233, 53), item(17, 270, 382, 226, 53)];
         let page = if self.settings { SETTINGS } else { CAPTURE };
@@ -212,7 +375,7 @@ impl View {
         if id == 18 {
             return self.last.is_some() && !self.active && !self.shooting;
         }
-        if id == 3 && self.shooting {
+        if matches!(id, 3 | 9) && self.shooting {
             return false;
         }
         if id == 17 {
@@ -227,13 +390,48 @@ impl View {
         let c = &self.c;
         match self.hover {
             4 => {
-                let s = c.spec(
-                    c.region
-                        .as_ref()
-                        .map_or(self.monitors[c.screen], |r| r.area),
-                );
-                format!("{} × {}  ·  {} FPS", s.w, s.h, s.fps)
+                let r = self.source();
+                let s = c.spec(r);
+                if s.w > r.w as u32 || s.h > r.h as u32 {
+                    c.tr(
+                        "Для MP4 дублируем край области до чётного размера.",
+                        "MP4 repeats the edge pixels to reach even dimensions.",
+                    )
+                    .into()
+                } else {
+                    c.tr(
+                        "Исходный размер сохраняет чёткость текста.",
+                        "Native resolution keeps text sharp.",
+                    )
+                    .into()
+                }
             }
+            21 => {
+                if c.mp4 {
+                    let s = c.spec(self.source());
+                    let value = format!("{:.2}", s.bitrate as f64 / 1e6);
+                    if c.en {
+                        format!("Target bitrate: {value} Mbps. Resolution and FPS stay the same.")
+                    } else {
+                        format!(
+                            "Битрейт около {} Мбит/с. Размер и частота не меняются.",
+                            value.replace('.', ",")
+                        )
+                    }
+                } else {
+                    c.tr(
+                        "Сжатие кадров AVI. Для небольших файлов выберите MP4.",
+                        "AVI frame compression. Choose MP4 for smaller files.",
+                    )
+                    .into()
+                }
+            }
+            20 => c
+                .tr(
+                    "Если запись тормозит, попробуйте 20 или 15 кадров/с.",
+                    "If recording stutters, try 20 or 15 FPS.",
+                )
+                .into(),
             5 => c
                 .tr(
                     "AVI занимает больше места. MP4 сильнее нагружает процессор.",
@@ -248,8 +446,14 @@ impl View {
                 .into(),
             9 => c
                 .tr(
-                    "Чтобы остановить запись, нажмите значок в трее.",
-                    "Click the tray icon to stop recording.",
+                    "Окно видно вам, но его нет в видео и на снимках. Если Windows не поддерживает исключение, окно временно скроется.",
+                    "Keep Castiron visible but out of videos and screenshots. If Windows cannot exclude it, the window hides temporarily.",
+                )
+                .into(),
+            19 => c
+                .tr(
+                    "Показывать в углу экрана, когда идёт запись видео.",
+                    "Show a recording indicator in the corner of the screen.",
                 )
                 .into(),
             18 => self
@@ -352,6 +556,28 @@ impl Pen {
         DeleteObject(pen);
     }
 }
+pub unsafe fn draw_badge(dc: HDC, w: i32, h: i32, en: bool, dim: bool) {
+    let state = SaveDC(dc);
+    let width = if en { 122 } else { 102 };
+    SetMapMode(dc, MM_ANISOTROPIC);
+    SetWindowExtEx(dc, width, 34, std::ptr::null_mut());
+    SetViewportExtEx(dc, w, h, std::ptr::null_mut());
+    SetBkMode(dc, TRANSPARENT as _);
+    let p = Pen(dc);
+    p.fill(rect(0, 0, width, 34), BG);
+    p.circle(17, 17, 8, if dim { 0x432425 } else { 0x642c2b });
+    p.circle(17, 17, 5, if dim { 0xbe3736 } else { 0xff4c48 });
+    p.text(
+        rect(32, 0, width - 38, 34),
+        if en { "Recording" } else { "Запись" },
+        15,
+        INK,
+        true,
+        0,
+    );
+    RestoreDC(dc, state);
+}
+
 pub unsafe fn draw(s: &Surface, v: &View) {
     let dc = s.dc;
     let state = SaveDC(dc);
@@ -391,10 +617,31 @@ pub unsafe fn draw(s: &Surface, v: &View) {
         p.label(24, 252, 226, c.tr("Запись / стоп", "Record / stop"));
         p.label(24, 304, 226, c.tr("Снимок", "Screenshot"));
     } else {
-        p.label(24, 120, 150, c.tr("Экран", "Display"));
-        p.label(24, 168, 150, c.tr("Качество", "Quality"));
-        p.label(24, 216, 84, c.tr("Видео", "Video"));
-        p.label(270, 216, 110, c.tr("Снимок", "Screenshot"));
+        for (y, ru, en) in [
+            (ROW_1, "Экран", "Display"),
+            (ROW_2, "Разрешение", "Resolution"),
+            (ROW_3, "Качество", "Quality"),
+            (ROW_4, "Видео", "Video"),
+        ] {
+            p.text(
+                rect(24, y, FIELD_X - 30, FIELD_H),
+                c.tr(ru, en),
+                16,
+                DIM,
+                false,
+                0,
+            );
+        }
+        for (y, ru, en) in [(ROW_3, "Кадры/с", "FPS"), (ROW_4, "Снимок", "Image")] {
+            p.text(
+                rect(RIGHT_LABEL, y, RIGHT_X - RIGHT_LABEL - 6, FIELD_H),
+                c.tr(ru, en),
+                16,
+                DIM,
+                false,
+                0,
+            );
+        }
         p.fill(rect(24, 267, 472, 1), LINE);
     }
     for b in v.items() {
@@ -444,22 +691,35 @@ pub unsafe fn draw(s: &Surface, v: &View) {
                 p.fill(b, field);
                 p.text(b, if c.en { "EN" } else { "RU" }, 14, INK, true, DT_CENTER)
             }
-            3..=6 => {
+            3..=6 | 20 | 21 => {
                 p.fill(b, field);
+                let selected = match id {
+                    4 => v.resolution(c.short_side),
+                    20 => c.fps.to_string(),
+                    21 => v.quality_label(c.quality).to_owned(),
+                    5 => if c.mp4 { "MP4" } else { "AVI" }.to_owned(),
+                    _ => v.options(id).swap_remove(v.choice(id)),
+                };
                 p.text(
                     rect(b.x + 12, b.y, b.w - 46, b.h),
-                    &v.options(id)[v.choice(id)],
+                    &selected,
                     16,
                     ink,
                     false,
                     0,
                 );
                 let x = b.x + b.w - 23;
-                p.line(x, b.y + 17, 5, 5, DIM);
-                p.line(x + 5, b.y + 22, 5, -5, DIM)
+                let y = b.y + b.h / 2 - 2;
+                p.line(x, y, 5, 5, DIM);
+                p.line(x + 5, y + 5, 5, -5, DIM)
             }
-            7..=9 => {
-                let val = [c.sound, c.mic, c.hide][id - 7];
+            7..=9 | 19 => {
+                let (val, label) = match id {
+                    7 => (c.sound, c.tr("Звук с экрана", "System audio")),
+                    8 => (c.mic, c.tr("Микрофон", "Microphone")),
+                    9 => (c.hide, c.tr("Исключить окно из кадра", "Exclude window")),
+                    _ => (c.indicator, c.tr("Индикатор записи", "Recording indicator")),
+                };
                 let sq = rect(b.x, b.y + 10, 19, 19);
                 p.fill(sq, if val || hot { RUST } else { DIM });
                 if val {
@@ -470,11 +730,7 @@ pub unsafe fn draw(s: &Surface, v: &View) {
                 }
                 p.text(
                     rect(b.x + 30, b.y, b.w - 30, b.h),
-                    [
-                        c.tr("Звук с экрана", "System audio"),
-                        c.tr("Микрофон", "Microphone"),
-                        c.tr("Скрывать окно при захвате", "Hide window during capture"),
-                    ][id - 7],
+                    label,
                     16,
                     if hot { RUST } else { ink },
                     false,
@@ -608,16 +864,20 @@ pub unsafe fn draw(s: &Surface, v: &View) {
     }
     p.text(
         rect(24, 351, if v.enabled(18) { 318 } else { 472 }, 27),
-        &v.status,
+        &v.info(),
         14,
-        RUST,
+        if v.status.is_empty() && !v.delayed && v.low_space.is_none() {
+            DIM
+        } else {
+            RUST
+        },
         false,
         0,
     );
     if v.tip {
         let msg = v.hint();
         if !msg.is_empty() {
-            let y = if v.hover <= 6 || matches!(v.hover, 10..=13) {
+            let y = if v.hover <= 6 || matches!(v.hover, 20 | 21) || matches!(v.hover, 10..=13) {
                 265
             } else {
                 116

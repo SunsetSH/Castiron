@@ -1,21 +1,16 @@
 use super::*;
 use std::path::PathBuf;
 use windows_sys::Win32::UI::Shell::*;
-// IDs are persisted. The order in the menu is independent of the storage format.
-pub const PROFILE_ORDER: [usize; 4] = [0, 3, 1, 2];
-pub const PROFILES: [(&str, &str, i32, u32, u8, u32); 4] = [
-    ("Экономный", "Economy", 1280, 15, 81, 4_000_000),
-    ("Стандартный", "Standard", 1600, 24, 87, 9_000_000),
-    ("Высокий", "High", 1920, 30, 93, 18_000_000),
-    ("Текст", "Text", 1920, 15, 90, 9_000_000),
-];
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub en: bool,
     pub sound: bool,
     pub mic: bool,
     pub hide: bool,
-    pub quality: usize,
+    pub indicator: bool,
+    pub short_side: u32,
+    pub fps: u32,
+    pub quality: video::Quality,
     pub mp4: bool,
     pub jpeg: bool,
     pub keys: [u32; 2],
@@ -54,7 +49,10 @@ impl Settings {
             sound: false,
             mic: false,
             hide: true,
-            quality: 0,
+            indicator: true,
+            short_side: 0,
+            fps: 30,
+            quality: video::Quality::default(),
             mp4: false,
             jpeg: false,
             keys: [119, 120],
@@ -83,12 +81,27 @@ impl Settings {
                     "sound" => self.sound = b,
                     "mic" => self.mic = b,
                     "hide" => self.hide = b,
-                    "quality" => {
-                        self.quality = v
-                            .parse::<usize>()
+                    "indicator" => self.indicator = b,
+                    "short_side" => {
+                        self.short_side = v
+                            .parse()
                             .ok()
-                            .filter(|&i| i < PROFILES.len())
+                            .filter(|n| video::LIMITS.contains(n))
                             .unwrap_or(0)
+                    }
+                    "fps" => {
+                        self.fps = v
+                            .parse()
+                            .ok()
+                            .filter(|n| video::FPS.contains(n))
+                            .unwrap_or(30)
+                    }
+                    // Legacy "quality" was a combined size/FPS profile, not a compression level.
+                    "video_quality" => {
+                        self.quality = video::Quality::ALL
+                            .into_iter()
+                            .find(|q| q.key() == v)
+                            .unwrap_or_default()
                     }
                     "mp4" => self.mp4 = b,
                     "jpeg" => self.jpeg = b,
@@ -113,7 +126,28 @@ impl Settings {
         }
     }
     pub fn serialize(&self) -> String {
-        let mut data=format!("en={}\nsound={}\nmic={}\nhide={}\nquality={}\nmp4={}\njpeg={}\nmonitor={}\nrecord={}\nshot={}\nvideo={}\nphotos={}\n",self.en,self.sound,self.mic,self.hide,self.quality,self.mp4,self.jpeg,self.screen,self.keys[0],self.keys[1],self.dirs[0].display(),self.dirs[1].display());
+        let mut data = format!(
+            concat!(
+                "en={}\nsound={}\nmic={}\nhide={}\nindicator={}\n",
+                "short_side={}\nfps={}\nvideo_quality={}\nmp4={}\njpeg={}\nmonitor={}\n",
+                "record={}\nshot={}\nvideo={}\nphotos={}\n"
+            ),
+            self.en,
+            self.sound,
+            self.mic,
+            self.hide,
+            self.indicator,
+            self.short_side,
+            self.fps,
+            self.quality.key(),
+            self.mp4,
+            self.jpeg,
+            self.screen,
+            self.keys[0],
+            self.keys[1],
+            self.dirs[0].display(),
+            self.dirs[1].display()
+        );
         if let Some(r) = &self.region {
             data.push_str(&format!("region={}\n", r.serialize()));
         }
@@ -140,19 +174,23 @@ impl Settings {
         }
     }
     pub fn spec(&self, r: Rect) -> Spec {
-        self.profile_spec(r, self.quality)
+        self.spec_at(r, self.short_side)
     }
-    pub fn profile_spec(&self, r: Rect, id: usize) -> Spec {
-        let (_, _, max, fps, q, bitrate) = PROFILES[id];
-        let r = r.video();
-        let scale = (max as f64 / r.w.max(r.h).max(2) as f64).min(1.);
-        let even = |v: i32| ((v as f64 * scale) as u32 & !1).max(2);
+    pub fn spec_at(&self, r: Rect, limit: u32) -> Spec {
+        self.video_spec(r, limit, self.quality, self.mp4)
+    }
+    pub fn video_spec(&self, r: Rect, limit: u32, quality: video::Quality, mp4: bool) -> Spec {
+        let (mut w, mut h) = video::dimensions(r.w.max(0) as u32, r.h.max(0) as u32, limit);
+        if mp4 {
+            w += w & 1;
+            h += h & 1;
+        }
         Spec {
-            w: even(r.w),
-            h: even(r.h),
-            fps,
-            q,
-            bitrate,
+            w,
+            h,
+            fps: self.fps,
+            compression: quality.compression(),
+            bitrate: quality.bitrate(w, h, self.fps),
             audio: self.sound || self.mic,
         }
     }

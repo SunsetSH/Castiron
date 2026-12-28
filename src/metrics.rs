@@ -4,11 +4,12 @@ pub const GRAB: usize = 1;
 pub const CONVERT: usize = 2;
 pub const WRITE: usize = 3;
 pub const FINISH: usize = 4;
+pub const COMPARE: usize = 5;
 
 #[cfg(test)]
 #[derive(Default, Debug)]
 pub struct Stats {
-    pub timings: [Vec<u64>; 5],
+    pub timings: [Vec<u64>; 6],
     pub frames: u64,
     pub late: u64,
     pub unchanged: u64,

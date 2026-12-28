@@ -169,6 +169,11 @@ impl Mp4 {
         let settings = attributes()?;
         settings.SetUINT32(&CODECAPI_AVEncNumWorkerThreads, 2)?;
         settings.SetUINT32(&CODECAPI_AVLowLatencyMode, 1)?;
+        // At low target rates, large initial keyframes can dominate short clips.
+        // Limit their precision only for Economy. Keep the target on older codecs.
+        if let Some(min_qp) = s.compression.min_qp {
+            settings.SetUINT32(&CODECAPI_AVEncVideoMinQP, min_qp)?;
+        }
         // Some older Media Foundation builds do not accept codec options.
         let input = media(false, false)?;
         if writer.SetInputMediaType(video, &input, &settings).is_err() {

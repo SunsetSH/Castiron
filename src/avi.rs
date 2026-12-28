@@ -90,6 +90,23 @@ fn header(s: Spec, n: u32, len: u32, size: u32) -> Vec<u8> {
     tag!(b"movi");
     b
 }
+// Large desktop JPEGs can cross a power of two by only a few bytes.
+// Grow in bounded steps and propagate allocation failure to the finalizer.
+struct JpegBuffer(Vec<u8>);
+impl Write for JpegBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.0.capacity() - self.0.len() < bytes.len() {
+            self.0
+                .try_reserve_exact(bytes.len().max(256 * 1024))
+                .map_err(io::Error::other)?;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 pub struct Avi {
     file: BufWriter<File>,
     s: Spec,
@@ -148,11 +165,22 @@ impl Avi {
         result
     }
     fn write_pair(&mut self, px: &[u8], pcm: &[u8], repeat: bool) -> io::Result<()> {
-        let mut jpg = std::mem::take(&mut self.buf);
-        if !repeat || jpg.is_empty() {
+        self.lengths
+            .try_reserve(1 + usize::from(self.s.audio))
+            .map_err(io::Error::other)?;
+        let mut jpg = JpegBuffer(std::mem::take(&mut self.buf));
+        if !repeat || jpg.0.is_empty() {
             let _timer = crate::metrics::timer(crate::metrics::CONVERT);
-            jpg.clear();
-            jpeg_encoder::Encoder::new(&mut jpg, self.s.q)
+            jpg.0.clear();
+            let mut encoder = jpeg_encoder::Encoder::new(&mut jpg, self.s.compression.jpeg);
+            // Preserve fine coloured text except in the smallest output mode.
+            use jpeg_encoder::SamplingFactor;
+            encoder.set_sampling_factor(if self.s.compression.subsample {
+                SamplingFactor::F_2_2
+            } else {
+                SamplingFactor::F_1_1
+            });
+            encoder
                 .encode(
                     px,
                     self.s.w as _,
@@ -162,8 +190,8 @@ impl Avi {
                 .map_err(io::Error::other)?;
         }
         let _timer = crate::metrics::timer(crate::metrics::WRITE);
-        self.chunk(b"00dc", &jpg)?;
-        self.buf = jpg;
+        self.chunk(b"00dc", &jpg.0)?;
+        self.buf = jpg.0;
         if self.s.audio {
             self.chunk(b"01wb", pcm)?;
         }
@@ -216,7 +244,7 @@ fn partial_pairs_are_excluded_from_avi_index() {
         w: 80,
         h: 60,
         fps: 15,
-        q: 81,
+        compression: crate::video::Compression::full_color(81),
         bitrate: 0,
         audio: true,
     };

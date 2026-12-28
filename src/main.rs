@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 mod audio;
 mod avi;
+mod indicator;
 mod metrics;
 mod mp4;
 mod region;
@@ -9,12 +10,12 @@ type Res<T> = Result<T, Box<dyn std::error::Error>>;
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
-#[derive(Copy, Clone)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 struct Spec {
     w: u32,
     h: u32,
     fps: u32,
-    q: u8,
+    compression: video::Compression,
     bitrate: u32,
     audio: bool,
 }
@@ -38,5 +39,6 @@ fn main() {
 }
 #[cfg(test)]
 mod tests;
+mod video;
 mod view;
 use view::*;

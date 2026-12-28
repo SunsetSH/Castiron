@@ -16,6 +16,7 @@ use windows_sys::Win32::{
 const TRAY: u32 = WM_APP + 1;
 const FINISHED: u32 = WM_APP + 2;
 const EXIT: u32 = WM_APP + 3;
+const RATE: u32 = WM_APP + 6;
 const LOW_SPACE: u32 = WM_APP + 5;
 const STARTED: u32 = WM_APP + 4;
 const LEAVE: u32 = 0x2a3;
@@ -103,7 +104,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
         }
         WM_SIZE | WM_MOUSEMOVE | LEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN
         | WM_SYSKEYDOWN | WM_HOTKEY | WM_TIMER | WM_KILLFOCUS | WM_DISPLAYCHANGE | TRAY
-        | FINISHED | STARTED | EXIT | LOW_SPACE => {
+        | FINISHED | STARTED | EXIT | LOW_SPACE | RATE => {
             if msg == WM_SYSKEYDOWN && w == VK_F4 as usize {
                 return DefWindowProcW(h, msg, w, l);
             }
@@ -189,7 +190,30 @@ unsafe fn notify(h: HWND, message: &str) {
     d.szInfo = info;
     Shell_NotifyIconW(NIM_MODIFY, &d);
 }
+#[derive(Debug, PartialEq, Eq)]
+enum WindowCapture {
+    Normal,
+    Excluded,
+    Hidden,
+}
+
+// Exclusion can expose a black placeholder for the first composition pass.
+// Share the deadline with a screenshot taken while the video is starting.
+const COMPOSE_DELAY: Duration = Duration::from_millis(170);
+fn wait_for_window(ready: Option<Instant>) {
+    if let Some(deadline) = ready {
+        let now = Instant::now();
+        if deadline > now {
+            thread::sleep(deadline - now);
+            unsafe {
+                windows_sys::Win32::Graphics::Dwm::DwmFlush();
+            }
+        }
+    }
+}
+
 struct App {
+    badge: Option<indicator::Badge>,
     display_changed: bool,
     h: HWND,
     v: View,
@@ -200,12 +224,16 @@ struct App {
     photo: Option<Job>,
     stop: Option<Sender<()>>,
     started: Option<Instant>,
-    hidden: bool,
+    window_capture: WindowCapture,
+    capture_ready: Option<Instant>,
     exit: bool,
     photo_error: Option<String>,
 }
 impl App {
     unsafe fn paint(&self) {
+        if self.window_capture == WindowCapture::Hidden || (self.h != 0 && IsIconic(self.h) != 0) {
+            return;
+        }
         CANVAS.with(|slot| {
             if let Some(s) = slot.borrow().as_ref() {
                 draw(s, &self.v)
@@ -219,11 +247,48 @@ impl App {
         self.v.status = s;
         SetTimer(self.h, 3, 5500, None);
     }
-    unsafe fn restore(&mut self) {
-        if self.hidden && !self.v.active && !self.v.shooting {
-            ShowWindow(self.h, SW_SHOWNOACTIVATE);
-            self.hidden = false
+    // Video and F9 share one exclusion. A second capture must not reset it.
+    unsafe fn prepare_window(&mut self) {
+        if !self.v.c.hide || self.window_capture != WindowCapture::Normal {
+            return;
         }
+        if exclude_from_capture(self.h) {
+            self.window_capture = WindowCapture::Excluded;
+        } else if IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 {
+            ShowWindow(self.h, SW_HIDE);
+            self.window_capture = WindowCapture::Hidden;
+        } else {
+            return;
+        }
+        self.capture_ready = Some(Instant::now() + COMPOSE_DELAY);
+    }
+
+    unsafe fn restore(&mut self) {
+        if self.v.active || self.v.shooting {
+            return;
+        }
+        match self.window_capture {
+            WindowCapture::Normal => return,
+            WindowCapture::Excluded => {
+                if SetWindowDisplayAffinity(self.h, WDA_NONE) == 0 {
+                    self.status(
+                        self.v
+                            .c
+                            .tr(
+                                "Не удалось снять исключение окна. Перезапустите Castiron",
+                                "Cannot reset window capture. Restart Castiron",
+                            )
+                            .into(),
+                    );
+                    return;
+                }
+            }
+            WindowCapture::Hidden => {
+                ShowWindow(self.h, SW_SHOWNOACTIVATE);
+            }
+        }
+        self.window_capture = WindowCapture::Normal;
+        self.capture_ready = None;
     }
     unsafe fn start(&mut self, video: bool) -> Res<()> {
         if video && self.v.active {
@@ -247,6 +312,9 @@ impl App {
         ))?;
         if video {
             self.display_changed = false;
+            self.v.mb_min = 0;
+            self.v.delayed = false;
+            self.v.low_space = None;
         }
         self.v.last = None;
         if r.w < 2 || r.h < 2 {
@@ -254,15 +322,20 @@ impl App {
                 .tr("Выберите экран заново", "Select the display again")
                 .into());
         }
-        if video && !tray(h, NIM_ADD, c.en) && c.hide && !self.v.registered[0] {
+        if !self.v.active && self.window_capture == WindowCapture::Excluded {
+            self.restore();
+            if !c.hide && self.window_capture == WindowCapture::Excluded {
+                return Err(self.v.status.clone().into());
+            }
+        }
+        self.prepare_window();
+        let ready = self.capture_ready;
+        let hidden = self.window_capture == WindowCapture::Hidden;
+        if video && !tray(h, NIM_ADD, c.en) && hidden && !self.v.registered[0] {
+            self.restore();
             return Err(c
                 .tr("Назначьте клавишу остановки", "Assign a stop key")
                 .into());
-        }
-        let hide = c.hide && !self.hidden && IsWindowVisible(h) != 0 && IsIconic(h) == 0;
-        if hide {
-            ShowWindow(h, SW_HIDE);
-            self.hidden = true
         }
         KillTimer(h, 3);
         self.v.status.clear();
@@ -270,9 +343,7 @@ impl App {
         self.v.tip = false;
         let (tx, rx) = mpsc::channel();
         let work = thread::Builder::new().spawn(move || {
-            if hide {
-                thread::sleep(Duration::from_millis(170))
-            }
+            wait_for_window(ready);
             let result = if video {
                 record(&c, r, rx, h)
             } else {
@@ -305,6 +376,7 @@ impl App {
         Ok(())
     }
     fn stop(&mut self) {
+        self.badge = None;
         if let Some(tx) = self.stop.take() {
             let _ = tx.send(());
             self.v.closing = true;
@@ -312,8 +384,9 @@ impl App {
     }
     unsafe fn finished(&mut self, video: bool) {
         let job = if video {
+            self.badge = None;
             tray(self.h, NIM_DELETE, false);
-            KillTimer(self.h, 1);
+            self.v.low_space = None;
             if let Some(t) = self.started {
                 self.v.elapsed = t.elapsed();
             }
@@ -363,7 +436,13 @@ impl App {
                             );
                         }
                     }
-                    self.status(message)
+                    // Preserve a failed WDA_NONE reset warning after a successful save.
+                    if self.window_capture != WindowCapture::Excluded
+                        || self.v.active
+                        || self.v.shooting
+                    {
+                        self.status(message);
+                    }
                 }
                 Err(e) => {
                     let c = &self.v.c;
@@ -376,8 +455,8 @@ impl App {
                         c.tr("Проверьте микрофон", "Check microphone")
                     } else if video && c.mp4 {
                         c.tr(
-                            "Ошибка MP4. Проверьте папку или выберите AVI",
-                            "MP4 failed. Check the folder or select AVI",
+                            "Ошибка MP4. Снизьте частоту, уменьшите разрешение или выберите AVI.",
+                            "MP4 failed. Lower the frame rate or resolution, or select AVI.",
                         )
                     } else {
                         c.tr(
@@ -385,7 +464,7 @@ impl App {
                             "Capture failed. Check display and folder",
                         )
                     };
-                    if self.hidden && self.v.active {
+                    if self.window_capture != WindowCapture::Normal && self.v.active {
                         self.photo_error = Some(format!("{label} · {e}"))
                     } else {
                         MessageBoxW(
@@ -409,13 +488,17 @@ impl App {
         self.v.edit = NONE;
         self.v.tip = false;
         KillTimer(self.h, 2);
+        if matches!(id, 3..=5 | 7 | 8 | 20 | 21) {
+            self.v.status.clear();
+            self.v.delayed = false;
+        }
         match id {
             0 | 1 => {
                 self.v.settings = id == 1;
                 return Ok(());
             }
             2 => self.v.c.en = !self.v.c.en,
-            3..=6 => {
+            3..=6 | 20 | 21 => {
                 let b = self.v.items().find(|b| b.id == id).unwrap();
                 let menu = CreatePopupMenu();
                 let n = self.v.choice(id) as u32;
@@ -446,11 +529,7 @@ impl App {
                 match id {
                     3 => {
                         if index < self.v.monitors.len() {
-                            self.v.c.screen = index;
-                            if let Some(old) = self.v.c.region.take() {
-                                self.v.c.last_region = Some(old);
-                            }
-                            self.v.region_available = false;
+                            self.v.select_source(index, None);
                         } else {
                             let screen =
                                 if self.v.c.screen < region::physical_count(&self.v.monitors) {
@@ -461,15 +540,15 @@ impl App {
                             if let Some(sel) =
                                 region::pick(self.h, &self.v.c, self.v.monitors[screen])?
                             {
-                                self.v.c.screen = screen;
-                                self.v.c.region = Some(sel);
-                                self.v.region_available = true;
+                                self.v.select_source(screen, Some(sel));
                             } else {
                                 return Ok(());
                             }
                         }
                     }
-                    4 => self.v.c.quality = PROFILE_ORDER[index],
+                    4 => self.v.c.short_side = self.v.sizes().nth(index).unwrap_or(0),
+                    20 => self.v.c.fps = video::FPS[index],
+                    21 => self.v.c.quality = video::Quality::ALL[index],
                     5 => self.v.c.mp4 = index == 1,
                     _ => self.v.c.jpeg = index == 1,
                 }
@@ -477,6 +556,7 @@ impl App {
             7 => self.v.c.sound ^= true,
             8 => self.v.c.mic ^= true,
             9 => self.v.c.hide ^= true,
+            19 => self.v.c.indicator ^= true,
             10 | 12 => {
                 let dir = &mut self.v.c.dirs[(id - 10) / 2];
                 if let Some(path) = pick(self.h, dir)? {
@@ -613,7 +693,11 @@ impl App {
         match msg {
             WM_SIZE if w != SIZE_MINIMIZED as usize => {
                 let (width, height) = (l as u16 as i32, (l >> 16) as u16 as i32);
-                if width == 0 || height == 0 || (self.w, self.height) == (width, height) {
+                if (self.w, self.height) == (width, height) {
+                    self.paint();
+                    return Ok(());
+                }
+                if width == 0 || height == 0 {
                     return Ok(());
                 }
                 let canvas = Surface::new(width, height)?;
@@ -680,7 +764,8 @@ impl App {
                     self.activate(15 + w)?
                 }
             }
-            WM_TIMER if w == 1 => {
+            RATE if self.v.active && !self.v.closing => {
+                self.v.update_rate(w as u64, l);
                 if let Some(t) = self.started {
                     self.v.elapsed = t.elapsed();
                 }
@@ -694,28 +779,38 @@ impl App {
                 self.v.status.clear()
             }
             TRAY if l as u32 == WM_LBUTTONUP || l as u32 == WM_RBUTTONUP => self.stop(),
-            STARTED => {
+            STARTED if self.v.active && !self.v.closing => {
                 self.started = Some(Instant::now());
-                if !self.hidden {
-                    SetTimer(self.h, 1, 1000, None);
+                if self.v.c.indicator {
+                    let displays = &self.v.monitors;
+                    let index = if self.v.c.screen < region::physical_count(displays) {
+                        self.v.c.screen
+                    } else {
+                        0
+                    };
+                    if let Some(m) = displays.get(index) {
+                        self.badge = indicator::Badge::show(*m, self.v.c.en);
+                    }
                 }
             }
             FINISHED => self.finished(w != 0),
-            LOW_SPACE => {
-                let label = self.v.c.tr(
-                    "Мало места. До остановки примерно",
-                    "Low disk space. Stopping in about",
-                );
-                let msg = format!("{label} {w} {}", self.v.c.tr("с", "s"));
-                notify(self.h, &msg);
-                self.status(msg);
+            LOW_SPACE if self.v.active => {
+                self.v.low_space = (w <= 60).then_some(w as u64);
+                if w <= 60 && l == 0 {
+                    notify(self.h, &self.v.info());
+                }
+                return Ok(());
             }
             WM_DISPLAYCHANGE => {
                 if self.v.active {
                     self.display_changed = true;
                 }
                 self.stop();
-                self.v.monitors = screens();
+                let next = screens();
+                if next != self.v.monitors {
+                    self.v.c.short_side = 0;
+                }
+                self.v.monitors = next;
                 self.v.region_available = self
                     .v
                     .c
@@ -736,7 +831,10 @@ impl App {
                 }
             }
             _ if TRAY_RESET.with(|r| r.get() == msg) && self.v.active => {
-                if !tray(self.h, NIM_ADD, self.v.c.en) && !self.v.registered[0] {
+                if !tray(self.h, NIM_ADD, self.v.c.en)
+                    && self.window_capture == WindowCapture::Hidden
+                    && !self.v.registered[0]
+                {
                     self.stop()
                 }
             }
@@ -855,6 +953,7 @@ pub unsafe fn run() -> Res<()> {
     let canvas = Surface::new(w, height)?;
     CANVAS.with(|c| c.replace(Some(canvas)));
     let mut app = App {
+        badge: None,
         display_changed: false,
         h,
         v,
@@ -865,7 +964,8 @@ pub unsafe fn run() -> Res<()> {
         photo: None,
         stop: None,
         started: None,
-        hidden: false,
+        window_capture: WindowCapture::Normal,
+        capture_ready: None,
         exit: false,
         photo_error: None,
     };
@@ -911,6 +1011,7 @@ fn stop_events_are_idempotent() {
 #[cfg(test)]
 fn test_app() -> App {
     App {
+        badge: None,
         display_changed: false,
         h: 0,
         v: View::new(
@@ -929,7 +1030,8 @@ fn test_app() -> App {
         photo: None,
         stop: None,
         started: None,
-        hidden: true,
+        window_capture: WindowCapture::Normal,
+        capture_ready: None,
         exit: false,
         photo_error: None,
     }
@@ -978,7 +1080,6 @@ fn dpi_and_navigation() {
 fn late_screenshot_keeps_video_action() {
     unsafe {
         let mut app = test_app();
-        app.hidden = false;
         app.v.shooting = true;
         app.v.last = Some("video.mp4".into());
         app.v.status = "video.mp4".into();
@@ -1006,7 +1107,6 @@ fn synthetic_shell_session() {
         let root = std::env::current_dir().unwrap().join("target/shell-test");
         for mode in 0..4 {
             let mut a = test_app();
-            a.hidden = false;
             a.v.monitors = screens();
             a.v.c.mp4 = mode % 2 == 1;
             a.v.c.en = mode >= 2;
@@ -1056,7 +1156,7 @@ fn synthetic_shell_session() {
             while a.v.active || a.v.shooting {
                 assert!(Instant::now() < deadline);
                 let mut msg = zeroed();
-                if PeekMessageW(&mut msg, h, WM_APP, WM_APP + 5, PM_REMOVE) != 0 {
+                if PeekMessageW(&mut msg, h, WM_APP, RATE, PM_REMOVE) != 0 {
                     a.event(msg.message, msg.wParam, msg.lParam).unwrap();
                 } else {
                     thread::sleep(Duration::from_millis(5));
@@ -1076,5 +1176,117 @@ fn synthetic_shell_session() {
                 DestroyWindow(h);
             }
         }
+    }
+}
+
+#[test]
+fn shared_window_exclusion() {
+    unsafe {
+        let mut a = test_app();
+        a.window_capture = WindowCapture::Excluded;
+        for (video, photo) in [(true, true), (true, false), (false, true)] {
+            a.v.active = video;
+            a.v.shooting = photo;
+            a.restore();
+            assert_eq!(a.window_capture, WindowCapture::Excluded);
+            assert!(!a.v.enabled(9));
+        }
+    }
+}
+
+#[test]
+#[ignore = "shows two small test windows and samples their centre only, in memory"]
+fn visible_capture_controls() {
+    unsafe {
+        use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                unsafe {
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+        let create = |style, x, y, w, h| {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                wide("STATIC").as_ptr(),
+                wide("Castiron").as_ptr(),
+                style | WS_VISIBLE,
+                x,
+                y,
+                w,
+                h,
+                0,
+                0,
+                0,
+                null(),
+            );
+            assert_ne!(hwnd, 0);
+            UpdateWindow(hwnd);
+            Window(hwnd)
+        };
+        let x = GetSystemMetrics(SM_CXSCREEN) / 2;
+        let y = GetSystemMetrics(SM_CYSCREEN) / 2;
+        let _back = create(WS_POPUP | 6, x - 160, y - 100, 320, 200);
+        let sample = |size| {
+            let mut dst = Surface::new(size, size).unwrap();
+            let dc = GetDC(0);
+            assert_ne!(dc, 0);
+            let ok = dst.copy_from_dc(
+                dc,
+                Rect {
+                    x: x - 16,
+                    y: y - 16,
+                    w: 32,
+                    h: 32,
+                },
+            );
+            ReleaseDC(0, dc);
+            assert_ne!(ok, 0);
+            let data = dst.pixels();
+            let rgb = &data[..3];
+            assert!(data.chunks_exact(4).all(|p| &p[..3] == rgb));
+            [rgb[0], rgb[1], rgb[2]]
+        };
+        thread::sleep(Duration::from_millis(110));
+        DwmFlush();
+        let background = sample(32);
+        let front = create(WINDOW_STYLE | 4, x - 120, y - 70, 240, 140);
+        let mut a = test_app();
+        a.h = front.0;
+        thread::sleep(Duration::from_millis(120));
+        DwmFlush();
+        a.v.c.hide = false;
+        a.prepare_window();
+        let before = sample(32);
+        assert_eq!(a.window_capture, WindowCapture::Normal);
+        assert_ne!(before, background);
+        assert_ne!(background, [0; 3]);
+        a.v.c.hide = true;
+        a.prepare_window();
+        wait_for_window(a.capture_ready);
+        let first = sample(32);
+        let scaled = sample(16);
+        let visible = IsWindowVisible(a.h) != 0;
+        a.v.active = true;
+        a.v.shooting = true;
+        a.prepare_window();
+        a.v.shooting = false;
+        a.restore();
+        wait_for_window(a.capture_ready);
+        let during = sample(32);
+        a.v.active = false;
+        a.restore();
+        DwmFlush();
+        let after = sample(32);
+        eprintln!("visible={visible} background={background:?} before={before:?} first={first:?} scaled={scaled:?} during={during:?} after={after:?}");
+        assert!(visible);
+        assert_eq!(first, background);
+        assert_eq!(scaled, first);
+        assert_eq!(during, first);
+        assert_eq!(after, before);
+        assert!(a.capture_ready.is_none());
+        assert_eq!(a.window_capture, WindowCapture::Normal);
     }
 }

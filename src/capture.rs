@@ -14,15 +14,28 @@ pub struct Rect {
     pub w: i32,
     pub h: i32,
 }
-impl Rect {
-    pub fn video(self) -> Self {
-        Self {
-            w: self.w & !1,
-            h: self.h & !1,
-            ..self
-        }
-    }
+// On pre-2004 Windows, WDA_EXCLUDEFROMCAPTURE has different semantics:
+// a black box would end up in every frame. Keep that fallback disabled.
+pub(crate) unsafe fn supports_exclusion() -> bool {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::System::{
+        LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        SystemInformation::OSVERSIONINFOW,
+    };
+    let module = GetModuleHandleW(wide("ntdll.dll").as_ptr());
+    let Some(p) = GetProcAddress(module, b"RtlGetVersion\0".as_ptr()) else {
+        return false;
+    };
+    let version: unsafe extern "system" fn(*mut OSVERSIONINFOW) -> i32 = std::mem::transmute(p);
+    let mut v: OSVERSIONINFOW = zeroed();
+    v.dwOSVersionInfoSize = size_of::<OSVERSIONINFOW>() as u32;
+    version(&mut v) == 0 && v.dwBuildNumber >= 19041
 }
+
+pub(crate) unsafe fn exclude_from_capture(h: HWND) -> bool {
+    supports_exclusion() && SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) != 0
+}
+
 pub unsafe fn screens() -> Vec<Rect> {
     unsafe extern "system" fn add(_: isize, _: isize, r: *mut RECT, l: isize) -> i32 {
         let r = *r;
@@ -196,7 +209,30 @@ impl Surface {
     }
     pub unsafe fn pixels(&self) -> &[u8] {
         GdiFlush();
+        self.synced_pixels()
+    }
+    // Only for a DIB that has not been drawn into since its last GdiFlush.
+    unsafe fn synced_pixels(&self) -> &[u8] {
         std::slice::from_raw_parts(self.data, (self.w * self.h * 4) as _)
+    }
+    // Extend only the captured pixels, after drawing the cursor. Never read outside r.
+    pub(crate) unsafe fn pad_edges(&mut self, r: Rect) {
+        if self.w <= r.w && self.h <= r.h {
+            return;
+        }
+        debug_assert!((0..=1).contains(&(self.w - r.w)) && (0..=1).contains(&(self.h - r.h)));
+        GdiFlush();
+        let stride = self.w as usize * 4;
+        let end = stride * r.h as usize;
+        let pixels = std::slice::from_raw_parts_mut(self.data, stride * self.h as usize);
+        if self.w > r.w {
+            for row in pixels[..end].chunks_exact_mut(stride) {
+                row.copy_within(stride - 8..stride - 4, stride - 4);
+            }
+        }
+        if self.h > r.h {
+            pixels.copy_within(end - stride..end, end);
+        }
     }
     unsafe fn grab(&mut self, r: Rect) -> Res<()> {
         let src = GetDC(0);
@@ -217,8 +253,8 @@ impl Surface {
         let rop = SRCCOPY;
         #[cfg(feature = "diagnostics")]
         let rop = if self.layered { rop | CAPTUREBLT } else { rop };
-        if self.w == r.w && self.h == r.h {
-            BitBlt(self.dc, 0, 0, self.w, self.h, src, r.x, r.y, rop)
+        if (0..=1).contains(&(self.w - r.w)) && (0..=1).contains(&(self.h - r.h)) {
+            BitBlt(self.dc, 0, 0, r.w, r.h, src, r.x, r.y, rop)
         } else {
             StretchBlt(self.dc, 0, 0, self.w, self.h, src, r.x, r.y, r.w, r.h, rop)
         }
@@ -237,14 +273,14 @@ impl Surface {
     }
     unsafe fn overlay_cursor(&mut self, r: Rect, handle: HCURSOR, pos: POINT) {
         if self.cursor.as_ref().map(|v| v.handle) != Some(handle) {
-            self.cursor = CursorShape::load(handle, r, self.w, self.h);
+            self.cursor = CursorShape::load(handle, r, self.w.min(r.w), self.h.min(r.h));
         }
         if let Some(icon) = &self.cursor {
             if self.cursor_stage == 2 {
                 return;
             }
-            let x = cursor_axis(pos.x, r.x, icon.hotspot.0, r.w, self.w);
-            let y = cursor_axis(pos.y, r.y, icon.hotspot.1, r.h, self.h);
+            let x = cursor_axis(pos.x, r.x, icon.hotspot.0, r.w, self.w.min(r.w));
+            let y = cursor_axis(pos.y, r.y, icon.hotspot.1, r.h, self.h.min(r.h));
             let (width, height) = icon.size;
             if x < self.w && y < self.h && x > -width && y > -height {
                 if let Some(ops) = &icon.mono {
@@ -626,15 +662,14 @@ pub struct Saved {
     pub parts: usize,
 }
 pub unsafe fn record(c: &Settings, r: Rect, stop: Receiver<()>, hwnd: isize) -> Res<Saved> {
-    let src = r.video();
     #[cfg(feature = "diagnostics")]
     if std::env::var_os("CASTIRON_SYNTHETIC").is_some() {
-        return record_from(c, src, stop, hwnd, |s| {
+        return record_from(c, r, stop, hwnd, |s| {
             PatBlt(s.dc, 0, 0, s.w, s.h, WHITENESS);
             Ok(())
         });
     }
-    record_from(c, src, stop, hwnd, |surface| surface.grab(src))
+    record_from(c, r, stop, hwnd, |surface| surface.grab(r))
 }
 pub(crate) fn publish(path: &std::path::Path) -> Res<PathBuf> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
@@ -678,7 +713,16 @@ impl Space {
         self.count += 1;
         *self.recent.iter().max().unwrap()
     }
-    fn check(&mut self, c: &Settings, hwnd: HWND, bytes: u64) -> Res<()> {
+    // A sink can expose only a file header, then flush several seconds at once.
+    // Keep its target until we have at least two substantive writes in the window.
+    fn estimate(&self, target: u64) -> u64 {
+        let n = self.count.min(self.recent.len());
+        if n == 0 || (target != 0 && self.recent.iter().filter(|&&x| x > 4096).count() < 2) {
+            return target;
+        }
+        self.recent.iter().sum::<u64>() / n as u64
+    }
+    fn check(&mut self, c: &Settings, hwnd: HWND, rate: u64) -> Res<()> {
         let mut available = 0;
         let ok = unsafe {
             windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
@@ -691,7 +735,6 @@ impl Space {
         if ok == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        let rate = self.sample(bytes);
         // Two check intervals plus slack for the AVI index and pending writes.
         let reserve = (64 * 1024 * 1024).max(rate * 2 + 8 * 1024 * 1024);
         if available <= reserve {
@@ -699,10 +742,15 @@ impl Space {
         }
         if rate > 0 {
             let seconds = (available - reserve) / rate;
-            if !self.warned && seconds <= 60 && hwnd != 0 {
-                self.warned = true;
+            if hwnd != 0 && (seconds <= 60 || self.warned) {
                 unsafe {
-                    PostMessageW(hwnd, WM_APP + 5, seconds as usize, 0);
+                    PostMessageW(
+                        hwnd,
+                        WM_APP + 5,
+                        seconds.min(61) as usize,
+                        self.warned as isize,
+                    );
+                    self.warned = seconds <= 60;
                 }
             }
         }
@@ -812,16 +860,25 @@ pub unsafe fn record_from(
         count: 0,
         warned: false,
     };
-    space.check(c, hwnd, 0)?;
+    let target_rate = if c.mp4 {
+        video::target_bytes(s.bitrate, s.audio)
+    } else {
+        0
+    };
+    space.check(c, hwnd, target_rate)?;
+    let mut completed_bytes = 0;
+    let mut late_count = 0;
     let mut part = Some(Part::open(c, s)?);
     let mut parts = 0;
     let mut last = None;
     let mut pcm = Vec::new();
     let fps = s.fps as u64;
     let result = (|| -> Res<()> {
-        let mut capture = |dst: &mut Surface| {
+        let mut capture = |dst: &mut Surface| -> Res<()> {
             let _timer = metrics::timer(metrics::GRAB);
-            grab(dst)
+            grab(dst)?;
+            dst.pad_edges(r);
+            Ok(())
         };
         capture(&mut surface)?;
         mixer.start()?;
@@ -855,8 +912,12 @@ pub unsafe fn record_from(
                     .into());
             }
             let px = surface.pixels();
-            let prior = if n > 0 { Some(previous.pixels()) } else { None };
-            let still = prior == Some(px);
+            // The previous surface has already been flushed before the swap.
+            let prior = (n > 0).then(|| previous.synced_pixels());
+            let still = {
+                let _timer = metrics::timer(metrics::COMPARE);
+                prior == Some(px)
+            };
             while n < target {
                 if part.is_none() {
                     #[cfg(test)]
@@ -866,15 +927,6 @@ pub unsafe fn record_from(
                     part = Some(Part::open(c, s)?);
                 }
                 let p = part.as_mut().unwrap();
-                if n > 0 && n % fps == 0 {
-                    let bytes = match &p.output {
-                        Output::Avi(a) => a.bytes(),
-                        Output::Mp4(_) => p.path.metadata().map(|m| m.len()).unwrap_or(0).max(
-                            n / fps * ((s.bitrate as u64 / 8) + if s.audio { 16000 } else { 0 }),
-                        ),
-                    };
-                    space.check(c, hwnd, bytes)?;
-                }
                 mixer.read((48000 / s.fps) as _, &mut pcm)?;
                 #[cfg(test)]
                 if SYNTHETIC_AUDIO.with(|v| v.get()) {
@@ -892,10 +944,29 @@ pub unsafe fn record_from(
                 p.frame(data, &pcm, p.frames != 0 && (late || still))?;
                 metrics::frame(late, !late && still);
                 n += 1;
+                late_count += isize::from(late && !done);
+                if n % fps == 0 && !done {
+                    let total = match &p.output {
+                        Output::Avi(a) => completed_bytes + a.bytes(),
+                        Output::Mp4(_) => p
+                            .path
+                            .metadata()
+                            .map_or(space.last, |m| m.len().max(space.last)),
+                    };
+                    let peak = space.sample(total);
+                    space.check(c, hwnd, peak.max(target_rate))?;
+                    if hwnd != 0 {
+                        let rate = video::mb_min(space.estimate(target_rate));
+                        PostMessageW(hwnd, WM_APP + 6, rate as usize, late_count);
+                    }
+                    late_count = 0;
+                }
                 if p.full() && !(done && n == target) {
+                    if let Output::Avi(a) = &p.output {
+                        completed_bytes += a.bytes();
+                    }
                     last = Some(part.take().unwrap().close(c)?);
                     parts += 1;
-                    space.last = 0;
                 }
             }
             if done {
@@ -1008,6 +1079,11 @@ mod fault_tests {
         ] {
             assert_eq!(s.sample(total), peak);
         }
+        assert_eq!(s.estimate(0), 10);
+        assert_eq!(s.estimate(1_000_000), 1_000_000);
+        s.sample(500_120);
+        s.sample(1_000_120);
+        assert_eq!(s.estimate(1_000_000), 250_005);
     }
 }
 
@@ -1033,7 +1109,7 @@ fn cursor_frames() {
                 w: 640,
                 h: 360,
                 fps: if scale == 1 { 15 } else { 30 },
-                q: 90,
+                compression: video::Compression::full_color(90),
                 bitrate: 4_000_000,
                 audio: false,
             };

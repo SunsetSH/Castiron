@@ -10,7 +10,7 @@ fn formats() {
                 w: 640,
                 h: 360,
                 fps: 15,
-                q: 70,
+                compression: video::Compression::full_color(70),
                 bitrate: 1000000,
                 audio,
             };
@@ -64,10 +64,11 @@ fn previews() {
             "D:\\Pictures\\Castiron".into(),
         ];
         v.c.sound = true;
-        for i in 0..10 {
+        for i in 0..11 {
             v.settings = i % 2 == 1;
             v.c.en = i > 1;
             v.active = i == 2;
+            v.mb_min = if v.active { 640 } else { 0 };
             v.elapsed = std::time::Duration::from_secs(if v.active { 123 } else { 0 });
             if i >= 4 {
                 v.c.en = false;
@@ -79,7 +80,7 @@ fn previews() {
             }
             if i >= 6 {
                 v.settings = false;
-                v.c.quality = if i == 6 || i == 9 { 3 } else { 1 };
+                v.c.short_side = if i == 6 || i == 9 { 0 } else { 900 };
                 v.c.en = i >= 8;
                 v.c.keys = [119, 120];
                 v.tip = false;
@@ -92,6 +93,15 @@ fn previews() {
                         "Saved · 2026-12-28_18-12-12_230.mp4",
                     )
                     .into();
+            }
+            if i == 10 {
+                v.status.clear();
+                v.last = None;
+                v.c.en = false;
+                v.c.mp4 = true;
+                v.c.short_side = 0;
+                v.c.fps = 60;
+                v.focus = 20;
             }
             let scale = if (4..=5).contains(&i) { 150 } else { 100 };
             let s = Surface::new(W * scale / 100, H * scale / 100).unwrap();
@@ -110,7 +120,7 @@ fn settings_and_keys() {
     let mut c = Settings::defaults();
     c.apply("monitor=999\nquality=-1\nvideo=C:\\Видео=архив\nrecord=119\nshot=119\nmic=true\nphotos=relative");
     assert_eq!(c.keys, [119, 120]);
-    assert_eq!(c.quality, 0);
+    assert_eq!((c.short_side, c.fps), (0, 30));
     assert!(c.mic);
     assert!(c.dirs[1].is_absolute());
     assert!(c.dirs[0].ends_with("Видео=архив"));
@@ -135,11 +145,10 @@ fn geometry_and_navigation() {
     for (w, h) in [(1, 1), (801, 601), (1080, 1920), (7680, 2160), (1920, 1080)] {
         let r = Rect { x: -w, y: 0, w, h };
         let mut c = Settings::defaults();
-        for q in 0..3 {
-            c.quality = q;
+        for fps in video::FPS {
+            c.fps = fps;
             let s = c.spec(r);
-            assert!(s.w >= 2 && s.h >= 2 && s.w.max(s.h) <= 1920);
-            assert_eq!((s.w | s.h) & 1, 0);
+            assert_eq!((s.w, s.h), (w as u32, h as u32));
             assert_eq!(48000 % s.fps, 0);
         }
         let mut v = View::new(c, vec![r]);
@@ -265,7 +274,12 @@ fn recording_lifecycle() {
 }
 #[test]
 fn economy_throughput() {
-    let s = Settings::defaults().spec(Rect {
+    let s = Settings {
+        fps: 15,
+        short_side: 720,
+        ..Settings::defaults()
+    }
+    .spec(Rect {
         x: 0,
         y: 0,
         w: 1920,
@@ -391,27 +405,33 @@ fn profile_recording() {
         let simulated = std::env::var("PROFILE_AUDIO").as_deref() == Ok("click");
         SYNTHETIC_AUDIO.with(|v| v.set(simulated));
         c.mp4 = mode.ends_with(".mp4");
-        c.quality = mode
-            .chars()
-            .next()
-            .and_then(|v| v.to_digit(10))
-            .filter(|&v| v < 4)
-            .expect("profile id 0..3") as usize;
+        if let Ok(value) = std::env::var("PROFILE_QUALITY") {
+            c.apply(&format!("video_quality={value}"));
+        }
+        let fps = std::env::var("PROFILE_FPS").unwrap_or_else(|_| "30".into());
+        let limit = std::env::var("PROFILE_SIZE").unwrap_or_else(|_| "0".into());
+        c.apply(&format!("fps={fps}\nshort_side={limit}"));
         c.dirs[0] = std::env::current_dir().unwrap().join("target/profile");
         let r = Rect {
             x: 0,
             y: 0,
-            w: 1920,
-            h: 1080,
+            w: std::env::var("PROFILE_W")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(1920),
+            h: std::env::var("PROFILE_H")
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(1080),
         };
         let spec = c.spec(r);
         let scene = std::env::var("PROFILE_SCENE").unwrap_or_else(|_| "stripe".into());
         let mut source = Surface::new(r.w, r.h).unwrap();
         let ptr = source.test_pixels_mut().as_mut_ptr();
-        for y in 0..1080usize {
-            for x in 0..1920usize {
+        for y in 0..r.h as usize {
+            for x in 0..r.w as usize {
                 let v = ((x * 19 + y * 13) ^ ((x / 27 + y / 16) * 81)) as u8;
-                let p = ptr.add((y * 1920 + x) * 4);
+                let p = ptr.add((y * r.w as usize + x) * 4);
                 *p = v / 3 + 70;
                 *p.add(1) = v / 4 + 100;
                 *p.add(2) = v / 5 + 120;
@@ -419,8 +439,8 @@ fn profile_recording() {
         }
         SetBkMode(source.dc, TRANSPARENT as _);
         SetTextColor(source.dc, 0xFFFFFF);
-        for y in (0..1070).step_by(23) {
-            for x in (0..1900).step_by(300) {
+        for y in (0..r.h).step_by(23) {
+            for x in (0..r.w).step_by(300) {
                 TextOutW(
                     source.dc,
                     x,
@@ -449,6 +469,8 @@ fn profile_recording() {
         let cpu0 = cpu();
         let mut first = None;
         let mut next = 1;
+        let mut last_flash = None;
+        let stall = std::env::var_os("PROFILE_STALL").is_some();
         let mut peak_private = base.2;
         metrics::STATS.with(|stats| *stats.borrow_mut() = metrics::Stats::default());
         let file = record_from(&c, r, rx, 0, |s| {
@@ -471,7 +493,11 @@ fn profile_recording() {
                     }
                 }
             }
-            if simulated && n % spec.fps as i32 == 0 {
+            if stall && n == 6 {
+                std::thread::sleep(std::time::Duration::from_millis(155));
+            }
+            if simulated && last_flash != Some(elapsed.as_secs()) {
+                last_flash = Some(elapsed.as_secs());
                 PatBlt(s.dc, s.w - 60, 0, 60, 60, WHITENESS);
             }
             n += 1;
@@ -503,7 +529,7 @@ fn profile_recording() {
             eprintln!("scene={scene} wall_ms={} cpu_ms={used} captures={n} frames={} late={} static={} file_ms={} peak_private_KiB={peak_private} bytes={} parts={}",actual.as_millis(),st.frames,st.late,st.unchanged,st.frames*1000/spec.fps as u64,file.path.metadata().unwrap().len(),file.parts);
             eprintln!("late_percent={:.3} economy_limit={}",st.late as f64*100.0/st.frames.max(1) as f64,
                 if st.late*100<=st.frames{"PASS"}else{"FAIL"});
-            for (label,v) in ["startup","grab","convert","write","finish"].iter().zip(st.timings.iter_mut()){
+            for (label,v) in ["startup","grab","convert","write","finish","compare"].iter().zip(st.timings.iter_mut()){
                 if v.is_empty(){continue}
                 v.sort_unstable();
                 eprintln!("{label} median/p95 us {} {}",v[v.len()/2],v[(v.len()*95).div_ceil(100)-1]);
@@ -524,29 +550,44 @@ fn profile_recording() {
 
 #[test]
 fn profile_compatibility() {
-    for (id, fps) in [(0, 15), (1, 24), (2, 30), (3, 15)] {
+    let r = Rect {
+        x: -2560,
+        y: 0,
+        w: 2560,
+        h: 1440,
+    };
+    for id in 0..4 {
         let mut c = Settings::defaults();
-        c.apply(&format!("quality={id}"));
+        c.apply(&format!(
+            "quality={id}\nmp4=true\nindicator=false\nmic=true\nen=false"
+        ));
+        assert_eq!((c.short_side, c.fps), (0, 30));
+        assert!(c.mp4 && c.mic && !c.indicator);
+        assert_eq!(c.quality, video::Quality::Balanced);
+        c.apply("short_side=1080\nfps=60\nquality=0");
         let mut loaded = Settings::defaults();
         loaded.apply(&c.serialize());
-        let r = Rect {
-            x: -1920,
-            y: 0,
-            w: 1920,
-            h: 1080,
-        };
-        let spec = loaded.spec(r);
-        assert_eq!(spec.fps, fps);
-        assert_eq!(loaded.quality, id);
-        if id == 3 {
-            assert_eq!(
-                (spec.w, spec.h, spec.bitrate, spec.q),
-                (1920, 1080, 9_000_000, 90)
-            );
+        let mut v = View::new(loaded, vec![r]);
+        assert_eq!(v.options(4)[v.choice(4)], "1920 × 1080");
+        assert_eq!(v.options(20)[v.choice(20)], "60");
+        assert_eq!(v.options(20), ["15", "20", "24", "30", "60"]);
+        for fps in [15, 60, 30] {
+            v.c.fps = fps;
+            for mp4 in [true, false] {
+                v.c.mp4 = mp4;
+                let spec = v.c.spec(r);
+                assert_eq!(
+                    (spec.w, spec.h, spec.fps, spec.compression.jpeg),
+                    (1920, 1080, fps, 85)
+                );
+            }
         }
-        let v = View::new(loaded, vec![r]);
-        assert_eq!(PROFILE_ORDER[v.choice(4)], id);
-        assert!(v.options(4)[v.choice(4)].contains(&spec.w.to_string()));
+        v.c.apply("fps=10\nshort_side=9999");
+        assert_eq!((v.c.short_side, v.c.fps), (0, 30));
+        v.active = true;
+        assert!(
+            !v.enabled(4) && !v.enabled(20) && !v.enabled(21) && v.enabled(16) && v.enabled(17)
+        );
     }
 }
 #[test]
@@ -569,12 +610,11 @@ fn selected_area_limits() {
             .valid(m, "DISPLAY2")
     );
     let a = sel.area;
-    let v = a.video();
-    assert_eq!((v.w, v.h), (1280, 720));
+    assert_eq!((c.spec(a).w, c.spec(a).h), (1281, 721));
     assert_eq!((a.w, a.h), (1281, 721));
-    assert_eq!(cursor_axis(-1710, a.x, 4, v.w, v.w), 96);
-    assert_eq!(cursor_axis(-1710, a.x, 4, v.w, v.w / 2), 48);
-    assert_eq!(cursor_axis(-1811, a.x, 0, v.w, v.w / 2), -1);
+    assert_eq!(cursor_axis(-1710, a.x, 4, a.w, a.w), 96);
+    assert_eq!(cursor_axis(-1710, a.x, 4, a.w, 640), 47);
+    assert_eq!(cursor_axis(-1811, a.x, 0, a.w, 640), -1);
     let local = Rect {
         x: 0,
         y: 0,
@@ -719,8 +759,9 @@ fn russian_labels_and_legacy_settings() {
         }],
     );
     let opt = v.options(4);
-    assert_eq!(opt[1], "Текст · 1920 × 1080 · 15 к/с");
-    assert_eq!(opt[2], "Стандартный · 1600 × 900 · 24 к/с");
+    assert_eq!(opt[0], "Исходное · 1920 × 1080");
+    assert_eq!(opt[1], "1600 × 900");
+    assert_eq!(v.info(), "≈ 51 МБ/мин");
     assert_eq!(v.options(3)[1], "Выбрать область…");
     assert!(v.options(3)[0].starts_with("Основной"));
 }
@@ -736,16 +777,31 @@ fn native_crop_excludes_outer_pixels() {
             w: 1281,
             h: 721,
         };
-        PatBlt(src.dc, r.x, r.y, 1280, 720, BLACKNESS);
-        let spec = Settings::defaults().spec(r);
-        let mut video = Surface::new(spec.w as _, spec.h as _).unwrap();
-        assert_ne!(video.copy_from_dc(src.dc, r.video()), 0);
-        assert!(video.pixels().chunks_exact(4).all(|p| p[..3] == [0; 3]));
+        PatBlt(src.dc, r.x, r.y, r.w, r.h, BLACKNESS);
+        SetPixel(src.dc, r.x + r.w - 1, r.y + r.h - 1, 0x00123456);
+        for mp4 in [false, true] {
+            let c = Settings {
+                mp4,
+                ..Settings::defaults()
+            };
+            let spec = c.spec(r);
+            assert_eq!(
+                (spec.w, spec.h),
+                if mp4 { (1282, 722) } else { (1281, 721) }
+            );
+            let mut video = Surface::new(spec.w as _, spec.h as _).unwrap();
+            assert_ne!(video.copy_from_dc(src.dc, r), 0);
+            video.pad_edges(r);
+            for (i, pixel) in video.pixels().chunks_exact(4).enumerate() {
+                let corner = i % spec.w as usize >= 1280 && i / spec.w as usize >= 720;
+                assert_eq!(pixel[..3], if corner { [0x12, 0x34, 0x56] } else { [0; 3] });
+            }
+        }
         let mut still = Surface::new(r.w, r.h).unwrap();
         assert_ne!(still.copy_from_dc(src.dc, r), 0);
         let p = still.pixels();
         assert_eq!(p[..3], [0; 3]);
-        assert_eq!(p[p.len() - 4..p.len() - 1], [255; 3]);
+        assert_eq!(p[p.len() - 4..p.len() - 1], [0x12, 0x34, 0x56]);
     }
 }
 #[test]
@@ -914,7 +970,7 @@ fn quality_chart() {
                 w: 1920,
                 h: 1080,
                 fps: 15,
-                q,
+                compression: video::Compression::full_color(q),
                 bitrate: 9_000_000,
                 audio: false,
             };
@@ -947,6 +1003,298 @@ fn quality_chart() {
             if let Some(m) = mp4 {
                 m.finish().unwrap();
             }
+        }
+        CoUninitialize();
+    }
+}
+
+#[test]
+#[ignore = "short QHD video comparison using only the simulated UI"]
+fn qhd_text() {
+    unsafe {
+        use windows::Win32::System::Com::*;
+        CoInitializeEx(None, COINIT_MULTITHREADED).unwrap();
+        let dir = std::env::current_dir().unwrap().join("target/qhd-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = Rect {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        };
+        let mut c = Settings::defaults();
+        c.fps = 15;
+        c.quality = video::Quality::Excellent;
+        c.en = false;
+        c.mic = false;
+        c.sound = false;
+        let panel = Surface::new(W, H).unwrap();
+        let source = Surface::new(r.w, r.h).unwrap();
+        draw(&panel, &View::new(c.clone(), vec![r]));
+        PatBlt(source.dc, 0, 0, r.w, r.h, BLACKNESS);
+        for x in [38, 694, 1350, 2006] {
+            for y in [20, 492, 964] {
+                BitBlt(source.dc, x, y, W, H, panel.dc, 0, 0, SRCCOPY);
+            }
+        }
+        image(
+            &source,
+            std::fs::File::create(dir.join("original.png")).unwrap(),
+            false,
+        )
+        .unwrap();
+        let now = c.spec(r);
+        let old = Spec {
+            w: 1920,
+            h: 1080,
+            compression: video::Compression::full_color(90),
+            ..now
+        };
+        for (name, s) in [("before.avi", old), ("after.avi", now)] {
+            let mut frame = Surface::new(s.w as i32, s.h as i32).unwrap();
+            assert_ne!(frame.copy_from_dc(source.dc, r), 0);
+            let mut avi = avi::Avi::new(std::fs::File::create(dir.join(name)).unwrap(), s).unwrap();
+            for i in 0..3 {
+                avi.frame(frame.pixels(), &[], i > 0).unwrap();
+            }
+            avi.finish().unwrap();
+        }
+        let mut mp = mp4::Mp4::new(dir.join("after.mp4").to_str().unwrap(), now).unwrap();
+        for i in 0..3 {
+            mp.frame(source.pixels(), &[], i > 0).unwrap();
+        }
+        mp.finish().unwrap();
+        CoUninitialize();
+    }
+}
+
+#[test]
+fn recording_estimate_priority() {
+    let mut v = View::new(
+        Settings::defaults(),
+        vec![Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        }],
+    );
+    v.c.en = false;
+    assert!(v.info().contains("выберите MP4"));
+    v.update_rate(320, 0);
+    assert_eq!(v.info(), "≈ 320 МБ/мин");
+    v.c.fps = 60;
+    assert!(!v.info().contains("320"));
+    v.c.fps = 30;
+    v.c.mp4 = true;
+    for (sound, mic) in [(false, true), (true, true), (true, false)] {
+        v.c.sound = sound;
+        v.c.mic = mic;
+        assert_eq!(v.info(), "≈ 52 МБ/мин");
+    }
+    v.active = true;
+    v.mb_min = 98;
+    assert_eq!(v.info(), "≈ 98 МБ/мин");
+    v.delayed = true;
+    assert!(v.info().contains("частоту"));
+    v.status = "test".into();
+    v.low_space = Some(5);
+    assert!(v.info().contains("Мало места"));
+}
+
+#[test]
+#[ignore = "microbenchmark for exact frame comparison"]
+fn compare_frames() {
+    use std::hint::black_box;
+    let a = vec![42u8; 1920 * 1080 * 4];
+    let mut b = a.clone();
+    for pos in [None, Some(a.len() - 1), Some(7)] {
+        if let Some(i) = pos {
+            b[i] = 43;
+        }
+        for block in [a.len(), 65536, 4096] {
+            let mut samples = Vec::new();
+            for _ in 0..31 {
+                let now = std::time::Instant::now();
+                let (x, y) = (black_box(&a), black_box(&b));
+                let same = if block == a.len() {
+                    x == y
+                } else {
+                    x.chunks(block).eq(y.chunks(block))
+                };
+                assert_eq!(same, pos.is_none());
+                samples.push(now.elapsed().as_nanos());
+            }
+            samples.sort_unstable();
+            eprintln!("{pos:?} block={block} median={}ns", samples[15]);
+        }
+        if let Some(i) = pos {
+            b[i] = 42;
+        }
+    }
+}
+
+#[test]
+fn switching_sources_preserves_frequency() {
+    let r = Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1080,
+    };
+    let mut v = View::new(
+        Settings {
+            fps: 24,
+            short_side: 720,
+            ..Settings::defaults()
+        },
+        vec![
+            r,
+            Rect {
+                x: -1366,
+                w: 1366,
+                h: 768,
+                ..r
+            },
+            Rect {
+                x: -1366,
+                w: 3286,
+                ..r
+            },
+        ],
+    );
+    v.select_source(0, None);
+    assert_eq!(v.c.short_side, 720);
+    for index in [1, 2, 0] {
+        v.c.short_side = 480;
+        v.select_source(index, None);
+        assert_eq!((v.c.fps, v.c.short_side), (24, 0));
+    }
+    v.c.short_side = 480;
+    v.select_source(
+        0,
+        Some(region::Selection::parse(
+            "DISPLAY1|0,0,1920,1080|100,100,501,301",
+        )),
+    );
+    assert_eq!((v.c.fps, v.c.short_side), (24, 0));
+    assert_eq!(v.options(4).len(), 1);
+    assert!(v.options(4)[0].contains("501 × 301"));
+    v.c.mp4 = true;
+    assert!(v.options(4)[0].contains("502 × 302"));
+    v.select_source(0, None);
+    assert!(v.c.last_region.is_some() && v.c.region.is_none());
+}
+
+#[test]
+fn quality_is_independent_and_persisted() {
+    use video::Quality::*;
+    let r = Rect {
+        x: 0,
+        y: 0,
+        w: 2560,
+        h: 1440,
+    };
+    let mut v = View::new(Settings::defaults(), vec![r]);
+    v.c.en = false;
+    v.c.jpeg = true;
+    let field = |id| v.items().find(|b| b.id == id).unwrap();
+    for id in [4, 5, 21] {
+        assert_eq!(field(id).x, field(3).x);
+    }
+    for id in [4, 20, 6] {
+        assert_eq!(field(id).x + field(id).w, field(3).x + field(3).w);
+    }
+    assert_eq!(field(6).x, field(20).x);
+    assert_eq!(field(5).w, field(21).w);
+    assert_eq!(v.options(21), ["Экономное", "Сбалансированное", "Отличное"]);
+    v.update_rate(913, 0);
+    for (mode, q, mb) in [(Economy, 67, 40), (Balanced, 85, 90), (Excellent, 96, 240)] {
+        v.c.quality = mode;
+        assert_eq!(video::Quality::ALL[v.choice(21)], mode);
+        assert_eq!(v.info().contains("913"), mode == Balanced);
+        let mut saved = Settings::defaults();
+        saved.apply(&v.c.serialize());
+        let spec = saved.spec(r);
+        assert_eq!(
+            (spec.w, spec.h, spec.fps, spec.compression.jpeg),
+            (2560, 1440, 30, q)
+        );
+        assert!(saved.jpeg && !saved.mp4 && saved.quality == mode);
+        v.c.mp4 = true;
+        assert_eq!(v.info(), format!("≈ {mb} МБ/мин"));
+        assert!(v.options(21)[v.choice(21)].ends_with(&v.info()));
+        assert!(v.options(5)[1].ends_with(&v.info()));
+        v.c.mp4 = false;
+    }
+    v.c.apply("video_quality=invalid");
+    assert_eq!(v.c.quality, Balanced);
+    for fps in video::FPS {
+        for (w, h) in [(501, 301), (1366, 768), (1920, 1080), (3840, 2160)] {
+            let b = video::Quality::ALL.map(|q| q.bitrate(w, h, fps));
+            assert!(b[0] < b[1] && b[1] < b[2]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "one second of simulated QHD scrolling per quality and format"]
+fn compression_levels() {
+    unsafe {
+        use windows::Win32::System::Com::*;
+        CoInitializeEx(None, COINIT_MULTITHREADED).unwrap();
+        let dir = std::env::current_dir().unwrap().join("target/levels");
+        std::fs::create_dir_all(&dir).unwrap();
+        let r = Rect {
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        };
+        let mut c = Settings {
+            en: false,
+            ..Settings::defaults()
+        };
+        let panel = Surface::new(W, H).unwrap();
+        draw(&panel, &View::new(c.clone(), vec![r]));
+        let src = Surface::new(r.w, r.h + 180).unwrap();
+        PatBlt(src.dc, 0, 0, src.w, src.h, BLACKNESS);
+        for x in [38, 694, 1350, 2006] {
+            for y in [20, 492, 964, 1436] {
+                BitBlt(src.dc, x, y, W, H, panel.dc, 0, 0, SRCCOPY);
+            }
+        }
+        let frame = Surface::new(r.w, r.h).unwrap();
+        for level in video::Quality::ALL {
+            c.quality = level;
+            let spec = c.spec(r);
+            let path = dir.join(level.key());
+            let mut avi = avi::Avi::new(
+                std::fs::File::create(path.with_extension("avi")).unwrap(),
+                spec,
+            )
+            .unwrap();
+            let mut mp4 =
+                mp4::Mp4::new(path.with_extension("mp4").to_str().unwrap(), spec).unwrap();
+            for n in 0..30 {
+                assert_ne!(
+                    BitBlt(frame.dc, 0, 0, r.w, r.h, src.dc, 0, 6 * n, SRCCOPY),
+                    0
+                );
+                if n == 0 && level == video::Quality::Balanced {
+                    image(
+                        &frame,
+                        std::fs::File::create(dir.join("source.png")).unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                }
+                let px = frame.pixels();
+                avi.frame(px, &[], false).unwrap();
+                mp4.frame(px, &[], false).unwrap();
+            }
+            avi.finish().unwrap();
+            mp4.finish().unwrap();
         }
         CoUninitialize();
     }
