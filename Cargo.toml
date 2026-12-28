@@ -1,0 +1,19 @@
+[package]
+name="Castiron"
+version="1.2.0"
+edition="2021"
+[dependencies]
+jpeg-encoder={version="=0.6.0",features=["simd"]}
+png="=0.17.13"
+flate2="=1.0.30"
+windows-sys={version="0.52",features=["Win32_Foundation","Win32_System_LibraryLoader","Win32_System_Threading","Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_UI_Controls","Win32_UI_Input_KeyboardAndMouse","Win32_UI_Shell","Win32_System_Com","Win32_System_SystemInformation","Win32_Globalization","Win32_Storage_FileSystem","Win32_UI_HiDpi","Win32_Security"]}
+windows={version="0.52",features=["Win32_Foundation","Win32_System_Com","Win32_Media_Audio","Win32_Media_MediaFoundation","Win32_Media_KernelStreaming","Win32_System_Com_StructuredStorage","Win32_System_Variant","Win32_UI_Shell_PropertiesSystem"]}
+[profile.release]
+opt-level=3
+lto="thin"
+codegen-units=1
+panic="abort"
+strip=true
+
+[features]
+diagnostics = []

@@ -1,0 +1,10 @@
+/target/
+/dist/
+*.partial.*
+*.pdb
+
+*.local.md
+*.pfx
+*.p12
+*.key
+*.pem
